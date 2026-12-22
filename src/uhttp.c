@@ -651,15 +651,47 @@ static void on_bytes_received(void* context, const unsigned char* buffer, size_t
                     data_length = convert_char_to_hex(begin, hex_len);
                     if (data_length == 0)
                     {
-                        if (accural_len - (iterator - initial_pos + 1) <= HTTP_END_TOKEN_LEN)
+                        /* The zero sized chunk ends the body. What follows is the trailer section,
+                           which ends with an empty line. Wait for the whole trailer section so the
+                           result does not depend on how the transport split the response. */
+                        const unsigned char* trailer_pos = iterator + 1;
+                        const unsigned char* trailer_end = NULL;
+                        const unsigned char* const buffer_end = initial_pos + accural_len;
+
+                        while (trailer_pos < buffer_end)
                         {
-                            http_data->recv_msg.recv_state = state_send_user_callback;
+                            const unsigned char* line_end = trailer_pos;
+
+                            while ((line_end < buffer_end) && (*line_end != '\n'))
+                            {
+                                line_end++;
+                            }
+
+                            if (line_end == buffer_end)
+                            {
+                                /* the trailer line is not complete yet */
+                                break;
+                            }
+
+                            if ((line_end == trailer_pos) || ((line_end == trailer_pos + 1) && (*trailer_pos == '\r')))
+                            {
+                                /* empty line: end of the trailer section */
+                                trailer_end = line_end + 1;
+                                break;
+                            }
+
+                            trailer_pos = line_end + 1;
                         }
-                        else
+
+                        if (trailer_end == NULL)
                         {
-                            // Need to continue parsing
-                            http_data->recv_msg.recv_state = state_process_headers;
+                            /* wait for the rest of the trailer section */
+                            break;
                         }
+
+                        /* the accrual buffer is discarded once the message is reported, so there is
+                           nothing to shrink here */
+                        http_data->recv_msg.recv_state = state_send_user_callback;
                         break;
                     }
                     else if ((data_length + HTTP_CRLF_LEN) < accural_len - (iterator - initial_pos))
@@ -692,8 +724,23 @@ static void on_bytes_received(void* context, const unsigned char* buffer, size_t
                             }
                             else
                             {
-                                // Move the iterator beyond the data we read and the /r/n
-                                iterator += (data_length + HTTP_CRLF_LEN);
+                                /* Move the iterator beyond the data we read and the line terminator that
+                                   follows it. A bare LF is a valid terminator (RFC 7230 3.5), and
+                                   assuming CRLF here shifts the parse by one byte for such a response. */
+                                if ((iterator[data_length] == '\r') && (iterator[data_length + 1] == '\n'))
+                                {
+                                    iterator += (data_length + HTTP_CRLF_LEN);
+                                }
+                                else if (iterator[data_length] == '\n')
+                                {
+                                    iterator += (data_length + 1);
+                                }
+                                else
+                                {
+                                    LogError("Missing line terminator after the chunk data.");
+                                    http_data->recv_msg.recv_state = state_error;
+                                    break;
+                                }
                             }
 
                             /* Codes_SRS_UHTTP_07_058: [ Once a chunk size value of 0 is encountered on_bytes_received shall call the on_request_callback with the http message ] */
