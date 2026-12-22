@@ -2464,4 +2464,124 @@ TEST_FUNCTION(uhttp_client_get_underlying_xio_succeed)
     uhttp_client_destroy(clientHandle);
 }
 
+
+/* ---------------------------------------------------------------------------
+   Chunked response decoder tests
+   --------------------------------------------------------------------------- */
+
+/* The decoder is driven through the mocked xio byte callback and only its outcome is asserted,
+   so every mocked call is ignored rather than matched one by one. */
+static void ignore_all_mocked_calls(void)
+{
+    STRICT_EXPECTED_CALL(BUFFER_append_build(IGNORED_ARG, IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(BUFFER_clone(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(BUFFER_create(IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(BUFFER_delete(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(BUFFER_length(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(BUFFER_new()).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(BUFFER_shrink(IGNORED_ARG, IGNORED_ARG, false)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(BUFFER_u_char(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(HTTPHeaders_AddHeaderNameValuePair(IGNORED_ARG, IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(HTTPHeaders_Alloc()).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(HTTPHeaders_Free(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(HTTPHeaders_GetHeader(IGNORED_ARG, IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(HTTPHeaders_GetHeaderCount(IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(STRING_c_str(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(STRING_concat(IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(STRING_concat_with_STRING(IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(STRING_construct(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(STRING_delete(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(STRING_new()).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(gballoc_free(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(gballoc_malloc(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(mallocAndStrcpy_s(IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(singlylinkedlist_add(IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(singlylinkedlist_create()).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(singlylinkedlist_destroy(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(singlylinkedlist_get_head_item(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(singlylinkedlist_item_get_value(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(singlylinkedlist_remove(IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(xio_destroy(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(xio_dowork(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(xio_send(IGNORED_ARG, IGNORED_ARG, IGNORED_ARG, IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(xio_setoption(IGNORED_ARG, IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(on_msg_recv_callback(IGNORED_ARG, IGNORED_ARG, IGNORED_ARG, IGNORED_ARG, IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(on_closed_callback(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(on_connection_callback(IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(on_error_callback(IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+}
+
+static HTTP_CLIENT_HANDLE create_client_for_response(void)
+{
+    HTTP_CLIENT_HANDLE clientHandle = uhttp_client_create(TEST_INTERFACE_DESC, TEST_CREATE_PARAM, on_error_callback, (void*)TEST_HTTP_EXAMPLE);
+    (void)uhttp_client_open(clientHandle, TEST_HOST_NAME, TEST_PORT_NUM, on_connection_callback, TEST_CONNECT_CONTEXT);
+    (void)uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, (const unsigned char*)TEST_HTTP_CONTENT, TEST_HTTP_CONTENT_LENGTH, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
+    return clientHandle;
+}
+
+static void feed_response(const char* response, size_t split)
+{
+    size_t len = strlen(response);
+    size_t offset = 0;
+
+    while (offset < len)
+    {
+        size_t chunk = split;
+        if (chunk > (len - offset))
+        {
+            chunk = len - offset;
+        }
+        g_onBytesRecv(g_onBytesRecv_ctx, (const unsigned char*)response + offset, chunk);
+        offset += chunk;
+    }
+}
+
+/* The same response must produce the same result however the transport split it. */
+static void assert_outcome_is_independent_of_split(const char* response)
+{
+    size_t len = strlen(response);
+    HTTP_CALLBACK_REASON expected_reason;
+    size_t expected_length;
+    size_t split;
+
+    /* the whole response in one read defines the expected outcome; every split must agree with it */
+    HTTP_CLIENT_HANDLE clientHandle = create_client_for_response();
+    umock_c_reset_all_calls();
+    ignore_all_mocked_calls();
+    feed_response(response, len);
+    expected_reason = g_http_cb_reason;
+    expected_length = g_http_cb_content_len;
+    uhttp_client_close(clientHandle, on_closed_callback, NULL);
+    uhttp_client_destroy(clientHandle);
+
+    for (split = 1; split <= len; split++)
+    {
+        clientHandle = create_client_for_response();
+        umock_c_reset_all_calls();
+        ignore_all_mocked_calls();
+        g_http_cb_reason = HTTP_CALLBACK_REASON_DISCONNECTED;
+        g_http_cb_content_len = 0;
+
+        feed_response(response, split);
+
+        ASSERT_ARE_EQUAL(HTTP_CALLBACK_REASON, expected_reason, g_http_cb_reason, "split size %zu", split);
+        ASSERT_ARE_EQUAL(size_t, expected_length, g_http_cb_content_len, "split size %zu", split);
+
+        uhttp_client_close(clientHandle, on_closed_callback, NULL);
+        uhttp_client_destroy(clientHandle);
+    }
+}
+
+TEST_FUNCTION(uhttp_client_onBytesReceived_chunked_outcome_is_split_independent)
+{
+    /* two well formed chunks */
+    assert_outcome_is_independent_of_split("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+    /* the last chunk followed by more bytes */
+    assert_outcome_is_independent_of_split("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nEXTRA");
+    /* a response that terminates its lines with a bare LF */
+    assert_outcome_is_independent_of_split("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\n0\n\n");
+    /* a trailer section after the last chunk */
+    assert_outcome_is_independent_of_split("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX: y\r\n\r\n");
+}
+
 END_TEST_SUITE(uhttp_ut)
