@@ -25,6 +25,11 @@
 #define TIME_MAX_BUFFER     16
 #define HTTP_CRLF_LEN       2
 #define HTTP_END_TOKEN_LEN  4
+
+/* A chunk size line is a hexadecimal length; cap it so that a malformed line cannot produce a
+   wrapped size_t and an allocation attempt the peer chose. */
+#define MAX_CHUNK_SIZE_HEX_DIGITS 8
+#define MAX_CHUNK_SIZE_BYTES      (64 * 1024 * 1024)
 #define MAX_CONTENT_LENGTH  16
 
 static const char* HTTP_REQUEST_LINE_FMT = "%s %s HTTP/1.1\r\n";
@@ -434,38 +439,69 @@ static int write_data_line(HTTP_CLIENT_HANDLE_DATA* http_data, const unsigned ch
     return result;
 }
 
-static int convert_char_to_hex(const unsigned char* hexText, size_t len)
+static int convert_char_to_hex(const unsigned char* hexText, size_t len, size_t* result)
 {
-    int result = 0;
-    for (size_t index = 0; index < len; index++)
+    int rc = 0;
+    size_t value = 0;
+    size_t digits = 0;
+
+    if ((hexText == NULL) || (result == NULL) || (len == 0))
     {
-        if (hexText[index] == ';')
+        rc = MU_FAILURE;
+    }
+    else
+    {
+        for (size_t index = 0; index < len; index++)
         {
-            break;
+            int digit;
+
+            if (hexText[index] == ';')
+            {
+                /* chunk extension: everything after the size is ignored */
+                break;
+            }
+            else if ((hexText[index] >= '0') && (hexText[index] <= '9'))
+            {
+                digit = hexText[index] - '0';
+            }
+            else if ((hexText[index] >= 'A') && (hexText[index] <= 'F'))
+            {
+                digit = hexText[index] - 'A' + 10;
+            }
+            else if ((hexText[index] >= 'a') && (hexText[index] <= 'f'))
+            {
+                digit = hexText[index] - 'a' + 10;
+            }
+            else
+            {
+                /* not a hexadecimal digit: the size line is malformed */
+                rc = MU_FAILURE;
+                break;
+            }
+
+            if ((digits == MAX_CHUNK_SIZE_HEX_DIGITS) || (value > (MAX_CHUNK_SIZE_BYTES >> 4)))
+            {
+                /* more digits than a chunk size may have, or a size above the accepted maximum */
+                rc = MU_FAILURE;
+                break;
+            }
+
+            value = (value << 4) + (size_t)digit;
+            digits++;
         }
-        else
+
+        if ((rc == 0) && ((digits == 0) || (value > MAX_CHUNK_SIZE_BYTES)))
         {
-            int accumulator = 0;
-            if (hexText[index] >= 48 && hexText[index] <= 57)
-            {
-                accumulator = hexText[index] - 48;
-            }
-            else if (hexText[index] >= 65 && hexText[index] <= 70)
-            {
-                accumulator = hexText[index] - 55;
-            }
-            else if (hexText[index] >= 97 && hexText[index] <= 102)
-            {
-                accumulator = hexText[index] - 87;
-            }
-            if (index > 0)
-            {
-                result = result << 4;
-            }
-            result += accumulator;
+            rc = MU_FAILURE;
         }
     }
-    return result;
+
+    if (rc == 0)
+    {
+        *result = value;
+    }
+
+    return rc;
 }
 
 static int setup_init_recv_msg(HTTP_RECV_DATA* recv_msg)
@@ -647,8 +683,14 @@ static void on_bytes_received(void* context, const unsigned char* buffer, size_t
                     size_t data_length = 0;
 
                     /* Codes_SRS_UHTTP_07_055: [ on_bytes_received shall convert the hexs length supplied in the response to the data length of the chunked data. ] */
-                    size_t hex_len = end - begin;
-                    data_length = convert_char_to_hex(begin, hex_len);
+                    size_t hex_len = (size_t)(end - begin);
+                    if (convert_char_to_hex(begin, hex_len, &data_length) != 0)
+                    {
+                        /* A malformed or oversized chunk size is refused, never turned into a length. */
+                        LogError("Invalid chunk size in the response.");
+                        http_data->recv_msg.recv_state = state_error;
+                        break;
+                    }
                     if (data_length == 0)
                     {
                         if (accural_len - (iterator - initial_pos + 1) <= HTTP_END_TOKEN_LEN)
