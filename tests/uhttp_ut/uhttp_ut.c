@@ -2464,4 +2464,108 @@ TEST_FUNCTION(uhttp_client_get_underlying_xio_succeed)
     uhttp_client_destroy(clientHandle);
 }
 
+
+/* ---------------------------------------------------------------------------
+   Chunked response decoder tests
+   --------------------------------------------------------------------------- */
+
+/* The decoder is driven through the mocked xio byte callback and only its outcome is asserted,
+   so every mocked call is ignored rather than matched one by one. */
+static void ignore_all_mocked_calls(void)
+{
+    STRICT_EXPECTED_CALL(BUFFER_append_build(IGNORED_ARG, IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(BUFFER_clone(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(BUFFER_create(IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(BUFFER_delete(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(BUFFER_length(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(BUFFER_new()).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(BUFFER_shrink(IGNORED_ARG, IGNORED_ARG, false)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(BUFFER_u_char(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(HTTPHeaders_AddHeaderNameValuePair(IGNORED_ARG, IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(HTTPHeaders_Alloc()).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(HTTPHeaders_Free(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(HTTPHeaders_GetHeader(IGNORED_ARG, IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(HTTPHeaders_GetHeaderCount(IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(STRING_c_str(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(STRING_concat(IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(STRING_concat_with_STRING(IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(STRING_construct(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(STRING_delete(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(STRING_new()).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(gballoc_free(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(gballoc_malloc(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(mallocAndStrcpy_s(IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(singlylinkedlist_add(IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(singlylinkedlist_create()).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(singlylinkedlist_destroy(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(singlylinkedlist_get_head_item(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(singlylinkedlist_item_get_value(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(singlylinkedlist_remove(IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(xio_destroy(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(xio_dowork(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(xio_send(IGNORED_ARG, IGNORED_ARG, IGNORED_ARG, IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(xio_setoption(IGNORED_ARG, IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(on_msg_recv_callback(IGNORED_ARG, IGNORED_ARG, IGNORED_ARG, IGNORED_ARG, IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(on_closed_callback(IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(on_connection_callback(IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+    STRICT_EXPECTED_CALL(on_error_callback(IGNORED_ARG, IGNORED_ARG)).IgnoreAllCalls();
+}
+
+static HTTP_CLIENT_HANDLE create_client_for_response(void)
+{
+    HTTP_CLIENT_HANDLE clientHandle = uhttp_client_create(TEST_INTERFACE_DESC, TEST_CREATE_PARAM, on_error_callback, (void*)TEST_HTTP_EXAMPLE);
+    (void)uhttp_client_open(clientHandle, TEST_HOST_NAME, TEST_PORT_NUM, on_connection_callback, TEST_CONNECT_CONTEXT);
+    (void)uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, (const unsigned char*)TEST_HTTP_CONTENT, TEST_HTTP_CONTENT_LENGTH, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
+    return clientHandle;
+}
+
+static void feed_response(const char* response, size_t split)
+{
+    size_t len = strlen(response);
+    size_t offset = 0;
+
+    while (offset < len)
+    {
+        size_t chunk = split;
+        if (chunk > (len - offset))
+        {
+            chunk = len - offset;
+        }
+        g_onBytesRecv(g_onBytesRecv_ctx, (const unsigned char*)response + offset, chunk);
+        offset += chunk;
+    }
+}
+
+/* Malformed or oversized chunk size lines used to be turned into a length instead of being
+   refused: nine digits wrapped to a small length so the decoder consumed body bytes and then read
+   the peer's data as chunk headers; a non-hex line parsed as zero and reported success with an empty
+   body; a size above any sane maximum left the decoder waiting for that many bytes forever. */
+TEST_FUNCTION(uhttp_client_onBytesReceived_invalid_chunk_size_is_refused)
+{
+    const char* responses[] = {
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n100000005\r\nhello\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\nhello\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7FFFFFFF\r\nXY"
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(responses) / sizeof(responses[0]); i++)
+    {
+        // arrange
+        HTTP_CLIENT_HANDLE clientHandle = create_client_for_response();
+        umock_c_reset_all_calls();
+        ignore_all_mocked_calls();
+        g_http_cb_reason = HTTP_CALLBACK_REASON_DISCONNECTED;
+
+        // act
+        feed_response(responses[i], strlen(responses[i]));
+
+        // assert
+        ASSERT_ARE_EQUAL(HTTP_CALLBACK_REASON, HTTP_CALLBACK_REASON_PARSING_ERROR, g_http_cb_reason, "response %zu", i);
+
+        uhttp_client_close(clientHandle, on_closed_callback, NULL);
+        uhttp_client_destroy(clientHandle);
+    }
+}
+
 END_TEST_SUITE(uhttp_ut)
