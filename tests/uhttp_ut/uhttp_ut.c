@@ -95,6 +95,7 @@ static void* g_on_io_error_ctx = NULL;
 static HTTP_CALLBACK_REASON g_http_cb_reason;
 static size_t g_http_cb_content_len;
 static unsigned int g_http_cb_status_code;
+static void* g_http_cb_context;
 static size_t g_header_count = 0;
 static ON_IO_OPEN_COMPLETE g_on_open_complete = NULL;
 static void* g_on_open_complete_context = NULL;
@@ -229,13 +230,13 @@ static const char* TEST_HTTP_BODY = "<html><head><title>An Example Page</title><
 void my_on_msg_recv_callback(void* callback_ctx, HTTP_CALLBACK_REASON request_result, const unsigned char* content, size_t content_length, unsigned int status_code,
     HTTP_HEADERS_HANDLE response_header)
 {
-    (void)callback_ctx;
     (void)content;
     (void)response_header;
 
     g_http_cb_reason = request_result;
     g_http_cb_content_len = content_length;
     g_http_cb_status_code = status_code;
+    g_http_cb_context = callback_ctx;
 }
 
 static int my_mallocAndStrcpy_s(char** destination, const char* source)
@@ -630,6 +631,7 @@ static void setup_uhttp_client_dowork_no_msg_mocks(void)
     STRICT_EXPECTED_CALL(xio_dowork(IGNORED_ARG));
     STRICT_EXPECTED_CALL(singlylinkedlist_get_head_item(IGNORED_ARG)).CallCannotFail();
     STRICT_EXPECTED_CALL(singlylinkedlist_item_get_value(IGNORED_ARG)).CallCannotFail();
+    STRICT_EXPECTED_CALL(singlylinkedlist_remove(IGNORED_ARG,IGNORED_ARG)).CallCannotFail();
     STRICT_EXPECTED_CALL(BUFFER_length(IGNORED_ARG)).CallCannotFail();
     STRICT_EXPECTED_CALL(STRING_c_str(IGNORED_ARG)).CallCannotFail();
     STRICT_EXPECTED_CALL(gballoc_malloc(IGNORED_ARG));
@@ -643,8 +645,6 @@ static void setup_uhttp_client_dowork_no_msg_mocks(void)
     STRICT_EXPECTED_CALL(BUFFER_delete(IGNORED_ARG));
     STRICT_EXPECTED_CALL(STRING_delete(IGNORED_ARG));
     STRICT_EXPECTED_CALL(gballoc_free(IGNORED_ARG));
-    STRICT_EXPECTED_CALL(singlylinkedlist_remove(IGNORED_ARG,IGNORED_ARG)).CallCannotFail();
-    STRICT_EXPECTED_CALL(singlylinkedlist_get_head_item(IGNORED_ARG));
 }
 
 static void setup_uhttp_client_dowork_msg_mocks(void)
@@ -652,6 +652,7 @@ static void setup_uhttp_client_dowork_msg_mocks(void)
     EXPECTED_CALL(xio_dowork(IGNORED_ARG));
     STRICT_EXPECTED_CALL(singlylinkedlist_get_head_item(IGNORED_ARG)).CallCannotFail();
     STRICT_EXPECTED_CALL(singlylinkedlist_item_get_value(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(singlylinkedlist_remove(IGNORED_ARG,IGNORED_ARG)).CallCannotFail();
     STRICT_EXPECTED_CALL(BUFFER_length(IGNORED_ARG))
         .SetReturn(TEST_HTTP_CONTENT_LENGTH).CallCannotFail();
     STRICT_EXPECTED_CALL(STRING_c_str(IGNORED_ARG)).CallCannotFail();
@@ -669,8 +670,12 @@ static void setup_uhttp_client_dowork_msg_mocks(void)
     STRICT_EXPECTED_CALL(BUFFER_delete(IGNORED_ARG));
     STRICT_EXPECTED_CALL(STRING_delete(IGNORED_ARG));
     STRICT_EXPECTED_CALL(gballoc_free(IGNORED_ARG));
-    STRICT_EXPECTED_CALL(singlylinkedlist_remove(IGNORED_ARG,IGNORED_ARG)).CallCannotFail();
-    STRICT_EXPECTED_CALL(singlylinkedlist_get_head_item(IGNORED_ARG)).CallCannotFail();
+}
+
+static void start_receiving_response(HTTP_CLIENT_HANDLE clientHandle)
+{
+    g_on_open_complete(g_on_open_complete_context, IO_OPEN_OK);
+    uhttp_client_dowork(clientHandle);
 }
 
 static void SetupProcessHeader(void)
@@ -1089,6 +1094,10 @@ TEST_FUNCTION(uhttp_client_close_free_headers_succeed)
         .IgnoreArgument_handle();
     STRICT_EXPECTED_CALL(STRING_delete(IGNORED_ARG))
         .IgnoreArgument_handle();
+    STRICT_EXPECTED_CALL(HTTPHeaders_Free(IGNORED_ARG))
+        .IgnoreArgument_httpHeadersHandle();
+    STRICT_EXPECTED_CALL(BUFFER_delete(IGNORED_ARG))
+        .IgnoreArgument_handle();
     STRICT_EXPECTED_CALL(gballoc_free(IGNORED_ARG))
         .IgnoreArgument_ptr();
     STRICT_EXPECTED_CALL(singlylinkedlist_remove(IGNORED_ARG,IGNORED_ARG))
@@ -1098,10 +1107,6 @@ TEST_FUNCTION(uhttp_client_close_free_headers_succeed)
         .IgnoreArgument_list();
     STRICT_EXPECTED_CALL(gballoc_free(IGNORED_ARG))
         .IgnoreArgument_ptr();
-    STRICT_EXPECTED_CALL(HTTPHeaders_Free(IGNORED_ARG))
-        .IgnoreArgument_httpHeadersHandle();
-    STRICT_EXPECTED_CALL(BUFFER_delete(IGNORED_ARG))
-        .IgnoreArgument_handle();
 
     // act
     uhttp_client_close(clientHandle, on_closed_callback, NULL);
@@ -1287,8 +1292,6 @@ TEST_FUNCTION(uhttp_client_execute_request_multiple_succeed)
     HTTP_CLIENT_RESULT httpResult2 = uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_POST, "/", TEST_HTTP_HEADERS_HANDLE, (const unsigned char*)TEST_HTTP_CONTENT, TEST_HTTP_CONTENT_LENGTH, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
     umock_c_reset_all_calls();
 
-    STRICT_EXPECTED_CALL(HTTPHeaders_Free(IGNORED_ARG));
-    STRICT_EXPECTED_CALL(BUFFER_delete(IGNORED_ARG));
     setup_uhttp_client_execute_request_with_content_mocks();
 
     HTTP_CLIENT_RESULT httpResult3 = uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_POST, "/", TEST_HTTP_HEADERS_HANDLE, (const unsigned char*)TEST_HTTP_CONTENT, TEST_HTTP_CONTENT_LENGTH, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
@@ -1524,6 +1527,7 @@ TEST_FUNCTION(uhttp_client_onBytesReceived_status_line_short_fragment_no_oob_rea
     HTTP_CLIENT_HANDLE clientHandle = uhttp_client_create(TEST_INTERFACE_DESC, TEST_CREATE_PARAM, on_error_callback, (void*)TEST_HTTP_EXAMPLE);
     (void)uhttp_client_open(clientHandle, TEST_HOST_NAME, TEST_PORT_NUM, on_connection_callback, TEST_CONNECT_CONTEXT);
     (void)uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, (const unsigned char*)TEST_HTTP_CONTENT, TEST_HTTP_CONTENT_LENGTH, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
+    start_receiving_response(clientHandle);
     umock_c_reset_all_calls();
 
     ASSERT_IS_NOT_NULL(g_onBytesRecv);
@@ -1554,6 +1558,7 @@ TEST_FUNCTION(uhttp_client_onBytesReceived_succeed)
     HTTP_CLIENT_HANDLE clientHandle = uhttp_client_create(TEST_INTERFACE_DESC, TEST_CREATE_PARAM, on_error_callback, (void*)TEST_HTTP_EXAMPLE);
     (void)uhttp_client_open(clientHandle, TEST_HOST_NAME, TEST_PORT_NUM, on_connection_callback, TEST_CONNECT_CONTEXT);
     (void)uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, (const unsigned char*)TEST_HTTP_CONTENT, TEST_HTTP_CONTENT_LENGTH, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
+    start_receiving_response(clientHandle);
     umock_c_reset_all_calls();
     ASSERT_IS_NOT_NULL(g_onBytesRecv);
 
@@ -1630,6 +1635,7 @@ TEST_FUNCTION(uhttp_client_onBytesReceived_succeed_2)
     HTTP_CLIENT_HANDLE clientHandle = uhttp_client_create(TEST_INTERFACE_DESC, TEST_CREATE_PARAM, on_error_callback, (void*)TEST_HTTP_EXAMPLE_2);
     (void)uhttp_client_open(clientHandle, TEST_HOST_NAME, TEST_PORT_NUM, on_connection_callback, TEST_CONNECT_CONTEXT);
     (void)uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, (const unsigned char*)TEST_HTTP_CONTENT, TEST_HTTP_CONTENT_LENGTH, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
+    start_receiving_response(clientHandle);
     ASSERT_IS_NOT_NULL(g_onBytesRecv);
     umock_c_reset_all_calls();
 
@@ -1694,27 +1700,52 @@ TEST_FUNCTION(uhttp_client_onBytesReceived_succeed_2)
     uhttp_client_destroy(clientHandle);
 }
 
-TEST_FUNCTION(uhttp_client_onBytesReceived_state_complete_succeed)
+/* Tests_SRS_UHTTP_07_062: [ A response shall only be accepted for a sent request. ] */
+TEST_FUNCTION(uhttp_client_onBytesReceived_rejects_data_before_request_is_sent)
 {
-    // arrange
+    HTTP_CLIENT_HANDLE clientHandle = uhttp_client_create(TEST_INTERFACE_DESC, TEST_CREATE_PARAM, on_error_callback, TEST_ERROR_CONTEXT);
+    (void)uhttp_client_open(clientHandle, TEST_HOST_NAME, TEST_PORT_NUM, on_connection_callback, TEST_CONNECT_CONTEXT);
+    (void)uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, NULL, 0, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
+    g_on_open_complete(g_on_open_complete_context, IO_OPEN_OK);
+    umock_c_reset_all_calls();
+
+    STRICT_EXPECTED_CALL(on_error_callback(TEST_ERROR_CONTEXT, HTTP_CALLBACK_REASON_PARSING_ERROR));
+    STRICT_EXPECTED_CALL(xio_dowork(IGNORED_ARG));
+
+    g_onBytesRecv(g_onBytesRecv_ctx, (const unsigned char*)TEST_SMALL_HTTP_EXAMPLE, 1);
+    uhttp_client_dowork(clientHandle);
+
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+    uhttp_client_close(clientHandle, on_closed_callback, NULL);
+    uhttp_client_destroy(clientHandle);
+}
+
+/* Tests_SRS_UHTTP_07_063: [ A sent request shall complete at most once. ] */
+TEST_FUNCTION(uhttp_client_dowork_waits_for_response_before_sending_next_request)
+{
     HTTP_CLIENT_HANDLE clientHandle = uhttp_client_create(TEST_INTERFACE_DESC, TEST_CREATE_PARAM, on_error_callback, (void*)TEST_HTTP_EXAMPLE);
     (void)uhttp_client_open(clientHandle, TEST_HOST_NAME, TEST_PORT_NUM, on_connection_callback, TEST_CONNECT_CONTEXT);
-    (void)uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, (const unsigned char*)TEST_HTTP_CONTENT, TEST_HTTP_CONTENT_LENGTH, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
+    (void)uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, NULL, 0, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
+    (void)uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, NULL, 0, on_msg_recv_callback, TEST_CLOSE_CONTEXT);
+    start_receiving_response(clientHandle);
+
+    umock_c_reset_all_calls();
+    STRICT_EXPECTED_CALL(xio_dowork(IGNORED_ARG));
+    uhttp_client_dowork(clientHandle);
+    ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
 
     size_t http_len = strlen(TEST_SMALL_HTTP_EXAMPLE);
     g_onBytesRecv(g_onBytesRecv_ctx, (const unsigned char*)TEST_SMALL_HTTP_EXAMPLE, http_len);
+    ASSERT_ARE_EQUAL(void_ptr, TEST_EXECUTE_CONTEXT, g_http_cb_context);
+
     umock_c_reset_all_calls();
-
-    // act
-    STRICT_EXPECTED_CALL(HTTPHeaders_Alloc());
-    STRICT_EXPECTED_CALL(BUFFER_new());
+    setup_uhttp_client_dowork_no_msg_mocks();
+    uhttp_client_dowork(clientHandle);
     setup_uhttp_client_onBytesReceived_small_ex();
-
-    http_len = strlen(TEST_SMALL_HTTP_EXAMPLE);
     g_onBytesRecv(g_onBytesRecv_ctx, (const unsigned char*)TEST_SMALL_HTTP_EXAMPLE, http_len);
 
-    // assert
     ASSERT_ARE_EQUAL(HTTP_CALLBACK_REASON, HTTP_CALLBACK_REASON_OK, g_http_cb_reason);
+    ASSERT_ARE_EQUAL(void_ptr, TEST_CLOSE_CONTEXT, g_http_cb_context);
     ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
 
     // Cleanup
@@ -1733,6 +1764,7 @@ TEST_FUNCTION(uhttp_client_onBytesReceived_small_ex_succeed)
     HTTP_CLIENT_HANDLE clientHandle = uhttp_client_create(TEST_INTERFACE_DESC, TEST_CREATE_PARAM, on_error_callback, (void*)TEST_HTTP_EXAMPLE);
     (void)uhttp_client_open(clientHandle, TEST_HOST_NAME, TEST_PORT_NUM, on_connection_callback, TEST_CONNECT_CONTEXT);
     (void)uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, (const unsigned char*)TEST_HTTP_CONTENT, TEST_HTTP_CONTENT_LENGTH, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
+    start_receiving_response(clientHandle);
     umock_c_reset_all_calls();
     ASSERT_IS_NOT_NULL(g_onBytesRecv);
 
@@ -1762,6 +1794,7 @@ TEST_FUNCTION(uhttp_client_onBytesReceived_chunk_response_1_succeed)
     HTTP_CLIENT_HANDLE clientHandle = uhttp_client_create(TEST_INTERFACE_DESC, TEST_CREATE_PARAM, on_error_callback, (void*)TEST_HTTP_EXAMPLE);
     (void)uhttp_client_open(clientHandle, TEST_HOST_NAME, TEST_PORT_NUM, on_connection_callback, TEST_CONNECT_CONTEXT);
     (void)uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, (const unsigned char*)TEST_HTTP_CONTENT, TEST_HTTP_CONTENT_LENGTH, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
+    start_receiving_response(clientHandle);
     umock_c_reset_all_calls();
     ASSERT_IS_NOT_NULL(g_onBytesRecv);
 
@@ -1795,6 +1828,9 @@ TEST_FUNCTION(uhttp_client_onBytesReceived_chunk_response_1_succeed)
     STRICT_EXPECTED_CALL(BUFFER_u_char(IGNORED_ARG));
 
     STRICT_EXPECTED_CALL(BUFFER_append_build(IGNORED_ARG, IGNORED_ARG, IGNORED_ARG));
+    STRICT_EXPECTED_CALL(BUFFER_shrink(IGNORED_ARG, IGNORED_ARG, false));
+    STRICT_EXPECTED_CALL(BUFFER_length(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(BUFFER_u_char(IGNORED_ARG));
     STRICT_EXPECTED_CALL(BUFFER_u_char(IGNORED_ARG));
     STRICT_EXPECTED_CALL(BUFFER_length(IGNORED_ARG));
     STRICT_EXPECTED_CALL(on_msg_recv_callback(IGNORED_ARG, HTTP_CALLBACK_REASON_OK, IGNORED_ARG, IGNORED_ARG, 200, IGNORED_ARG));
@@ -1829,6 +1865,7 @@ TEST_FUNCTION(uhttp_client_onBytesReceived_chunk_response_2_succeed)
     HTTP_CLIENT_HANDLE clientHandle = uhttp_client_create(TEST_INTERFACE_DESC, TEST_CREATE_PARAM, on_error_callback, (void*)TEST_HTTP_EXAMPLE);
     (void)uhttp_client_open(clientHandle, TEST_HOST_NAME, TEST_PORT_NUM, on_connection_callback, TEST_CONNECT_CONTEXT);
     (void)uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, (const unsigned char*)TEST_HTTP_CONTENT, TEST_HTTP_CONTENT_LENGTH, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
+    start_receiving_response(clientHandle);
     umock_c_reset_all_calls();
     ASSERT_IS_NOT_NULL(g_onBytesRecv);
 
@@ -1864,6 +1901,9 @@ TEST_FUNCTION(uhttp_client_onBytesReceived_chunk_response_2_succeed)
     STRICT_EXPECTED_CALL(BUFFER_length(IGNORED_ARG));
     STRICT_EXPECTED_CALL(BUFFER_u_char(IGNORED_ARG));
     STRICT_EXPECTED_CALL(BUFFER_append_build(IGNORED_ARG, IGNORED_ARG, IGNORED_ARG));
+    STRICT_EXPECTED_CALL(BUFFER_shrink(IGNORED_ARG, IGNORED_ARG, false));
+    STRICT_EXPECTED_CALL(BUFFER_length(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(BUFFER_u_char(IGNORED_ARG));
     STRICT_EXPECTED_CALL(BUFFER_u_char(IGNORED_ARG));
     STRICT_EXPECTED_CALL(BUFFER_length(IGNORED_ARG));
     STRICT_EXPECTED_CALL(on_msg_recv_callback(IGNORED_ARG, HTTP_CALLBACK_REASON_OK, IGNORED_ARG, IGNORED_ARG, 200, IGNORED_ARG));
@@ -1898,6 +1938,7 @@ TEST_FUNCTION(uhttp_client_onBytesReceived_chunk_response_IRL_succeed)
     HTTP_CLIENT_HANDLE clientHandle = uhttp_client_create(TEST_INTERFACE_DESC, TEST_CREATE_PARAM, on_error_callback, (void*)TEST_HTTP_EXAMPLE);
     (void)uhttp_client_open(clientHandle, TEST_HOST_NAME, TEST_PORT_NUM, on_connection_callback, TEST_CONNECT_CONTEXT);
     (void)uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, (const unsigned char*)TEST_HTTP_CONTENT, TEST_HTTP_CONTENT_LENGTH, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
+    start_receiving_response(clientHandle);
     umock_c_reset_all_calls();
     ASSERT_IS_NOT_NULL(g_onBytesRecv);
 
@@ -1941,6 +1982,9 @@ TEST_FUNCTION(uhttp_client_onBytesReceived_chunk_response_IRL_succeed)
     STRICT_EXPECTED_CALL(BUFFER_length(IGNORED_ARG));
     STRICT_EXPECTED_CALL(BUFFER_u_char(IGNORED_ARG));
     STRICT_EXPECTED_CALL(BUFFER_append_build(IGNORED_ARG, IGNORED_ARG, IGNORED_ARG));
+    STRICT_EXPECTED_CALL(BUFFER_shrink(IGNORED_ARG, IGNORED_ARG, false));
+    STRICT_EXPECTED_CALL(BUFFER_length(IGNORED_ARG));
+    STRICT_EXPECTED_CALL(BUFFER_u_char(IGNORED_ARG));
     STRICT_EXPECTED_CALL(BUFFER_u_char(IGNORED_ARG));
     STRICT_EXPECTED_CALL(BUFFER_length(IGNORED_ARG));
     STRICT_EXPECTED_CALL(on_msg_recv_callback(IGNORED_ARG, HTTP_CALLBACK_REASON_OK, IGNORED_ARG, IGNORED_ARG, 200, IGNORED_ARG));
@@ -1977,6 +2021,7 @@ TEST_FUNCTION(uhttp_client_onBytesReceived_chunk_response_IRL_2_succeed)
     HTTP_CLIENT_HANDLE clientHandle = uhttp_client_create(TEST_INTERFACE_DESC, TEST_CREATE_PARAM, on_error_callback, (void*)TEST_HTTP_EXAMPLE);
     (void)uhttp_client_open(clientHandle, TEST_HOST_NAME, TEST_PORT_NUM, on_connection_callback, TEST_CONNECT_CONTEXT);
     (void)uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, (const unsigned char*)TEST_HTTP_CONTENT, TEST_HTTP_CONTENT_LENGTH, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
+    start_receiving_response(clientHandle);
     umock_c_reset_all_calls();
     ASSERT_IS_NOT_NULL(g_onBytesRecv);
 
@@ -2046,12 +2091,33 @@ TEST_FUNCTION(uhttp_client_onBytesReceived_chunk_response_IRL_2_succeed)
 }
 
 /* Tests_SRS_UHTTP_07_048: [ If any error is encountered on_bytes_received shall set the state to error. ] */
+TEST_FUNCTION(uhttp_client_onBytesReceived_waits_for_complete_trailer_section)
+{
+    static const unsigned char response[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nX-Test: ok\r\n";
+    static const unsigned char trailer_end[] = "\r\n";
+    HTTP_CLIENT_HANDLE clientHandle = uhttp_client_create(TEST_INTERFACE_DESC, TEST_CREATE_PARAM, on_error_callback, TEST_ERROR_CONTEXT);
+    (void)uhttp_client_open(clientHandle, TEST_HOST_NAME, TEST_PORT_NUM, on_connection_callback, TEST_CONNECT_CONTEXT);
+    (void)uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, NULL, 0, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
+    start_receiving_response(clientHandle);
+
+    g_onBytesRecv(g_onBytesRecv_ctx, response, sizeof(response) - 1);
+    ASSERT_ARE_EQUAL(HTTP_CALLBACK_REASON, HTTP_CALLBACK_REASON_DISCONNECTED, g_http_cb_reason);
+
+    g_onBytesRecv(g_onBytesRecv_ctx, trailer_end, sizeof(trailer_end) - 1);
+    ASSERT_ARE_EQUAL(HTTP_CALLBACK_REASON, HTTP_CALLBACK_REASON_OK, g_http_cb_reason);
+    ASSERT_ARE_EQUAL(size_t, 1, g_http_cb_content_len);
+
+    uhttp_client_close(clientHandle, on_closed_callback, NULL);
+    uhttp_client_destroy(clientHandle);
+}
+
 TEST_FUNCTION(uhttp_client_onBytesReceived_small_ex_fail)
 {
     // arrange
     HTTP_CLIENT_HANDLE clientHandle = uhttp_client_create(TEST_INTERFACE_DESC, TEST_CREATE_PARAM, on_error_callback, (void*)TEST_HTTP_EXAMPLE);
     (void)uhttp_client_open(clientHandle, TEST_HOST_NAME, TEST_PORT_NUM, on_connection_callback, TEST_CONNECT_CONTEXT);
     (void)uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, (const unsigned char*)TEST_HTTP_CONTENT, TEST_HTTP_CONTENT_LENGTH, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
+    start_receiving_response(clientHandle);
     umock_c_reset_all_calls();
     ASSERT_IS_NOT_NULL(g_onBytesRecv);
 
