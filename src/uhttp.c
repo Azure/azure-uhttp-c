@@ -47,11 +47,11 @@ typedef enum RESPONSE_MESSAGE_STATE_TAG
     state_process_chunked_body,
 
     state_send_user_callback,
-    state_parse_complete,
 
     state_closing,
     state_closed,
-    state_error
+    state_error,
+    state_failed
 } RESPONSE_MESSAGE_STATE;
 
 typedef struct HTTP_RECV_DATA_TAG
@@ -96,6 +96,7 @@ typedef struct HTTP_SEND_DATA_TAG
     STRING_HANDLE relative_path;
     STRING_HANDLE header_line;
     BUFFER_HANDLE content;
+    HTTP_RECV_DATA response;
 } HTTP_SEND_DATA;
 
 static void send_complete_callback(void* context, IO_SEND_RESULT send_result)
@@ -503,17 +504,56 @@ static int setup_init_recv_msg(HTTP_RECV_DATA* recv_msg)
     return result;
 }
 
+static RESPONSE_MESSAGE_STATE finish_chunked_body(const unsigned char* start, const unsigned char* end)
+{
+    while (start < end)
+    {
+        const unsigned char* newline = memchr(start, '\n', end - start);
+        if (newline == NULL)
+        {
+            break;
+        }
+        if (newline == start || (newline == start + 1 && *start == '\r'))
+        {
+            if (newline + 1 == end)
+            {
+                return state_send_user_callback;
+            }
+            LogError("Unexpected data after the HTTP response");
+            return state_error;
+        }
+        if (memchr(start, ':', newline - start) == NULL)
+        {
+            LogError("Invalid HTTP trailer field");
+            return state_error;
+        }
+        start = newline + 1;
+    }
+    return state_process_chunked_body;
+}
+
+static void fail_connection(HTTP_CLIENT_HANDLE_DATA* http_data, HTTP_CALLBACK_REASON reason)
+{
+    http_data->connected = 0;
+    http_data->recv_msg.recv_state = state_failed;
+    if (http_data->on_error != NULL)
+    {
+        http_data->on_error(http_data->error_user_ctx, reason);
+    }
+}
+
 static void on_bytes_received(void* context, const unsigned char* buffer, size_t len)
 {
     HTTP_CLIENT_HANDLE_DATA* http_data = (HTTP_CLIENT_HANDLE_DATA*)context;
 
-    if (http_data != NULL && buffer != NULL && len > 0 && http_data->recv_msg.recv_state != state_error)
+    if (http_data != NULL && buffer != NULL && len > 0 && http_data->connected)
     {
-        if (http_data->recv_msg.recv_state == state_parse_complete)
+        /* Codes_SRS_UHTTP_07_062: [ A response shall only be accepted for a sent request. ] */
+        if (http_data->recv_msg.on_request_callback == NULL)
         {
-            // The callback is getting called during a new send.
-            setup_init_recv_msg(&http_data->recv_msg);
-
+            LogError("Received HTTP data with no request in flight");
+            fail_connection(http_data, HTTP_CALLBACK_REASON_PARSING_ERROR);
+            return;
         }
 
         if (http_data->recv_msg.recv_state == state_initial || http_data->recv_msg.recv_state == state_open)
@@ -651,15 +691,8 @@ static void on_bytes_received(void* context, const unsigned char* buffer, size_t
                     data_length = convert_char_to_hex(begin, hex_len);
                     if (data_length == 0)
                     {
-                        if (accural_len - (iterator - initial_pos + 1) <= HTTP_END_TOKEN_LEN)
-                        {
-                            http_data->recv_msg.recv_state = state_send_user_callback;
-                        }
-                        else
-                        {
-                            // Need to continue parsing
-                            http_data->recv_msg.recv_state = state_process_headers;
-                        }
+                        /* Codes_SRS_UHTTP_07_058: [ The terminating chunk and trailer section shall complete the response. ] */
+                        http_data->recv_msg.recv_state = finish_chunked_body(iterator + 1, initial_pos + accural_len);
                         break;
                     }
                     else if ((data_length + HTTP_CRLF_LEN) < accural_len - (iterator - initial_pos))
@@ -696,36 +729,17 @@ static void on_bytes_received(void* context, const unsigned char* buffer, size_t
                                 iterator += (data_length + HTTP_CRLF_LEN);
                             }
 
-                            /* Codes_SRS_UHTTP_07_058: [ Once a chunk size value of 0 is encountered on_bytes_received shall call the on_request_callback with the http message ] */
-                            if (*iterator == '0' && (accural_len - (iterator - initial_pos + 1) <= HTTP_END_TOKEN_LEN))
+                            size_t shrink_len = iterator - initial_pos;
+                            if (BUFFER_shrink(http_data->recv_msg.accrual_buff, shrink_len, false) != 0)
                             {
-                                if (accural_len - (iterator - initial_pos + 1) <= HTTP_END_TOKEN_LEN)
-                                {
-                                    http_data->recv_msg.recv_state = state_send_user_callback;
-                                }
-                                else
-                                {
-                                    // Need to continue parsing
-                                    http_data->recv_msg.recv_state = state_process_headers;
-                                }
+                                LogError("Failure shrinking accrual buffer.");
+                                http_data->recv_msg.recv_state = state_error;
                                 break;
                             }
                             else
                             {
-                                size_t shrink_len = iterator - initial_pos;
-                                if (shrink_len > 0)
-                                {
-                                    if (BUFFER_shrink(http_data->recv_msg.accrual_buff, shrink_len, false) != 0)
-                                    {
-                                        LogError("Failure shrinking accrual buffer.");
-                                        http_data->recv_msg.recv_state = state_error;
-                                    }
-                                    else
-                                    {
-                                        accural_len = BUFFER_length(http_data->recv_msg.accrual_buff);
-                                        initial_pos = iterator = BUFFER_u_char(http_data->recv_msg.accrual_buff);
-                                    }
-                                }
+                                accural_len = BUFFER_length(http_data->recv_msg.accrual_buff);
+                                initial_pos = iterator = BUFFER_u_char(http_data->recv_msg.accrual_buff);
                             }
                         }
                         begin = end = iterator;
@@ -780,18 +794,23 @@ static void on_bytes_received(void* context, const unsigned char* buffer, size_t
                     LOG(AZ_LOG_TRACE, LOG_LINE, "\r\n%.*s\r\n", (int)reply_len, reply_data);
                 }
             }
-            http_data->recv_msg.on_request_callback(http_data->recv_msg.user_ctx, http_reason, reply_data, reply_len, http_data->recv_msg.status_code, http_data->recv_msg.resp_header);
-            http_data->recv_msg.recv_state = state_parse_complete;
-        }
+            /* Codes_SRS_UHTTP_07_063: [ A sent request shall complete at most once. ] */
+            HTTP_RECV_DATA completed = http_data->recv_msg;
+            memset(&http_data->recv_msg, 0, sizeof(http_data->recv_msg));
+            if (http_reason == HTTP_CALLBACK_REASON_OK)
+            {
+                http_data->recv_msg.recv_state = state_open;
+            }
+            else
+            {
+                http_data->connected = 0;
+                http_data->recv_msg.recv_state = state_failed;
+            }
+            completed.on_request_callback(completed.user_ctx, http_reason, reply_data, reply_len, completed.status_code, completed.resp_header);
 
-        if (http_data->recv_msg.recv_state == state_parse_complete)
-        {
-            HTTPHeaders_Free(http_data->recv_msg.resp_header);
-            http_data->recv_msg.resp_header = NULL;
-            BUFFER_delete(http_data->recv_msg.msg_body);
-            http_data->recv_msg.msg_body = NULL;
-            BUFFER_delete(http_data->recv_msg.accrual_buff);
-            http_data->recv_msg.accrual_buff = NULL;
+            HTTPHeaders_Free(completed.resp_header);
+            BUFFER_delete(completed.msg_body);
+            BUFFER_delete(completed.accrual_buff);
         }
     }
 }
@@ -849,11 +868,7 @@ static void on_io_error(void* context)
     {
         HTTP_CLIENT_HANDLE_DATA* http_data = (HTTP_CLIENT_HANDLE_DATA*)context;
         /* Codes_SRS_UHTTP_07_051: [ if on_error callback is not NULL, on_io_error shall call on_error callback. ] */
-        if (http_data->on_error)
-        {
-            http_data->on_error(http_data->error_user_ctx, HTTP_CALLBACK_REASON_ERROR);
-        }
-        http_data->connected = 0;
+        fail_connection(http_data, HTTP_CALLBACK_REASON_ERROR);
     }
     else
     {
@@ -1252,6 +1267,8 @@ void uhttp_client_close(HTTP_CLIENT_HANDLE handle, ON_HTTP_CLOSED_CALLBACK on_cl
     {
         http_data->on_close_callback = on_close_callback;
         http_data->close_user_ctx = callback_ctx;
+        http_data->connected = 0;
+        http_data->recv_msg.recv_state = state_closing;
         /* Codes_SRS_UHTTP_07_010: [If the xio_handle is NOT NULL http_client_close shall call xio_close to close the handle] */
         (void)xio_close(http_data->xio_handle, on_xio_close_complete, http_data);
 
@@ -1264,6 +1281,8 @@ void uhttp_client_close(HTTP_CLIENT_HANDLE handle, ON_HTTP_CLOSED_CALLBACK on_cl
                 STRING_delete(send_data->relative_path);
                 BUFFER_delete(send_data->content);
                 STRING_delete(send_data->header_line);
+                HTTPHeaders_Free(send_data->response.resp_header);
+                BUFFER_delete(send_data->response.msg_body);
                 free(send_data);
             }
             singlylinkedlist_remove(http_data->data_list, pending_list_item);
@@ -1271,6 +1290,7 @@ void uhttp_client_close(HTTP_CLIENT_HANDLE handle, ON_HTTP_CLOSED_CALLBACK on_cl
 
         http_data->recv_msg.status_code = 0;
         http_data->recv_msg.recv_state = state_closed;
+        http_data->recv_msg.on_request_callback = NULL;
         http_data->recv_msg.total_body_len = 0;
         free(http_data->host_name);
         http_data->host_name = NULL;
@@ -1311,9 +1331,10 @@ HTTP_CLIENT_RESULT uhttp_client_execute_request(HTTP_CLIENT_HANDLE handle, HTTP_
     {
         HTTP_CLIENT_HANDLE_DATA* http_data = (HTTP_CLIENT_HANDLE_DATA*)handle;
 
-        http_data->recv_msg.on_request_callback = on_request_callback;
-        http_data->recv_msg.user_ctx = callback_ctx;
-        if (setup_init_recv_msg(&http_data->recv_msg) != 0)
+        HTTP_RECV_DATA response = { 0 };
+        response.on_request_callback = on_request_callback;
+        response.user_ctx = callback_ctx;
+        if (setup_init_recv_msg(&response) != 0)
         {
             /* Codes_SRS_UHTTP_07_017: [If any failure encountered http_client_execute_request shall return HTTP_CLIENT_ERROR] */
             LogError("Failure allocating http http_data items");
@@ -1325,10 +1346,6 @@ HTTP_CLIENT_RESULT uhttp_client_execute_request(HTTP_CLIENT_HANDLE handle, HTTP_
             if (send_data == NULL)
             {
                 LogError("Failure allocating http data items");
-                BUFFER_delete(http_data->recv_msg.msg_body);
-                http_data->recv_msg.msg_body = NULL;
-                HTTPHeaders_Free(http_data->recv_msg.resp_header);
-                http_data->recv_msg.resp_header = NULL;
                 result = HTTP_CLIENT_ERROR;
             }
             else
@@ -1340,10 +1357,6 @@ HTTP_CLIENT_RESULT uhttp_client_execute_request(HTTP_CLIENT_HANDLE handle, HTTP_
                 {
                     LogError("Failure allocating content buffer");
                     result = HTTP_CLIENT_ERROR;
-                    BUFFER_delete(http_data->recv_msg.msg_body);
-                    http_data->recv_msg.msg_body = NULL;
-                    HTTPHeaders_Free(http_data->recv_msg.resp_header);
-                    http_data->recv_msg.resp_header = NULL;
                     free(send_data);
                 }
                 else if ((send_data->header_line = STRING_new()) == NULL)
@@ -1351,10 +1364,6 @@ HTTP_CLIENT_RESULT uhttp_client_execute_request(HTTP_CLIENT_HANDLE handle, HTTP_
                     LogError("Failure allocating content buffer");
                     result = HTTP_CLIENT_ERROR;
                     BUFFER_delete(send_data->content);
-                    BUFFER_delete(http_data->recv_msg.msg_body);
-                    http_data->recv_msg.msg_body = NULL;
-                    HTTPHeaders_Free(http_data->recv_msg.resp_header);
-                    http_data->recv_msg.resp_header = NULL;
                     free(send_data);
                 }
                 else if (construct_http_headers(http_header_handle, content_len, send_data->header_line, false, http_data->host_name, http_data->port_num))
@@ -1363,10 +1372,6 @@ HTTP_CLIENT_RESULT uhttp_client_execute_request(HTTP_CLIENT_HANDLE handle, HTTP_
                     result = HTTP_CLIENT_ERROR;
                     BUFFER_delete(send_data->content);
                     STRING_delete(send_data->header_line);
-                    BUFFER_delete(http_data->recv_msg.msg_body);
-                    http_data->recv_msg.msg_body = NULL;
-                    HTTPHeaders_Free(http_data->recv_msg.resp_header);
-                    http_data->recv_msg.resp_header = NULL;
                     free(send_data);
                 }
                 else if ((list_item = singlylinkedlist_add(http_data->data_list, send_data)) == NULL)
@@ -1375,57 +1380,28 @@ HTTP_CLIENT_RESULT uhttp_client_execute_request(HTTP_CLIENT_HANDLE handle, HTTP_
                     BUFFER_delete(send_data->content);
                     LogError("Failure adding send data to list");
                     result = HTTP_CLIENT_ERROR;
-                    BUFFER_delete(http_data->recv_msg.msg_body);
-                    http_data->recv_msg.msg_body = NULL;
-                    HTTPHeaders_Free(http_data->recv_msg.resp_header);
-                    http_data->recv_msg.resp_header = NULL;
                     free(send_data);
+                }
+                else if ((send_data->relative_path = STRING_construct(relative_path == NULL ? "/" : relative_path)) == NULL)
+                {
+                    (void)singlylinkedlist_remove(http_data->data_list, list_item);
+                    STRING_delete(send_data->header_line);
+                    BUFFER_delete(send_data->content);
+                    LogError("Failure allocating relative path buffer");
+                    free(send_data);
+                    result = HTTP_CLIENT_ERROR;
                 }
                 else
                 {
-                    if (relative_path != NULL)
-                    {
-                        if ((send_data->relative_path = STRING_construct(relative_path)) == NULL)
-                        {
-                            (void)singlylinkedlist_remove(http_data->data_list, list_item);
-                            STRING_delete(send_data->header_line);
-                            BUFFER_delete(send_data->content);
-                            LogError("Failure allocating relative path buffer");
-                            BUFFER_delete(http_data->recv_msg.msg_body);
-                            http_data->recv_msg.msg_body = NULL;
-                            HTTPHeaders_Free(http_data->recv_msg.resp_header);
-                            http_data->recv_msg.resp_header = NULL;
-                            free(send_data);
-                            result = HTTP_CLIENT_ERROR;
-                        }
-                        else
-                        {
-                            /* Codes_SRS_UHTTP_07_018: [upon success http_client_execute_request shall return HTTP_CLIENT_OK.] */
-                            result = HTTP_CLIENT_OK;
-                        }
-                    }
-                    else
-                    {
-                        if ((send_data->relative_path = STRING_construct("/")) == NULL)
-                        {
-                            (void)singlylinkedlist_remove(http_data->data_list, list_item);
-                            STRING_delete(send_data->header_line);
-                            BUFFER_delete(send_data->content);
-                            LogError("Failure allocating relative path buffer");
-                            BUFFER_delete(http_data->recv_msg.msg_body);
-                            http_data->recv_msg.msg_body = NULL;
-                            HTTPHeaders_Free(http_data->recv_msg.resp_header);
-                            http_data->recv_msg.resp_header = NULL;
-                            free(send_data);
-                            result = HTTP_CLIENT_ERROR;
-                        }
-                        else
-                        {
-                            /* Codes_SRS_UHTTP_07_018: [upon success http_client_execute_request shall return HTTP_CLIENT_OK.] */
-                            result = HTTP_CLIENT_OK;
-                        }
-                    }
+                    send_data->response = response;
+                    /* Codes_SRS_UHTTP_07_018: [upon success http_client_execute_request shall return HTTP_CLIENT_OK.] */
+                    result = HTTP_CLIENT_OK;
                 }
+            }
+            if (result != HTTP_CLIENT_OK)
+            {
+                BUFFER_delete(response.msg_body);
+                HTTPHeaders_Free(response.resp_header);
             }
         }
     }
@@ -1441,45 +1417,38 @@ void uhttp_client_dowork(HTTP_CLIENT_HANDLE handle)
         xio_dowork(http_data->xio_handle);
 
         // Wait till I'm connected
-        if (handle->connected == 1)
+        if (http_data->connected && http_data->recv_msg.on_request_callback == NULL)
         {
-            LIST_ITEM_HANDLE pending_list_item;
-            /* Codes_SRS_UHTTP_07_016: [http_client_dowork shall iterate through the queued Data using the xio interface to send the http request in the following ways...] */
-            while ((pending_list_item = singlylinkedlist_get_head_item(http_data->data_list)) != NULL)
+            /* Codes_SRS_UHTTP_07_016: [http_client_dowork shall send one queued request when no response is outstanding.] */
+            LIST_ITEM_HANDLE pending_list_item = singlylinkedlist_get_head_item(http_data->data_list);
+            if (pending_list_item != NULL)
             {
                 HTTP_SEND_DATA* send_data = (HTTP_SEND_DATA*)singlylinkedlist_item_get_value(pending_list_item);
-                if (send_data != NULL)
+                if (send_data == NULL || singlylinkedlist_remove(http_data->data_list, pending_list_item) != 0)
                 {
+                    LogError("Failure dequeuing HTTP request");
+                    fail_connection(http_data, HTTP_CALLBACK_REASON_SEND_FAILED);
+                }
+                else
+                {
+                    http_data->recv_msg = send_data->response;
                     size_t content_len = BUFFER_length(send_data->content);
                     /* Codes_SRS_UHTTP_07_052: [uhttp_client_dowork shall call xio_send to transmits the header information... ] */
-                    if (send_http_data(http_data, send_data->request_type, STRING_c_str(send_data->relative_path), send_data->header_line) != 0)
-                    {
-                        LogError("Failure writing content buffer");
-                        if (http_data->on_error)
-                        {
-                            http_data->on_error(http_data->error_user_ctx, HTTP_CALLBACK_REASON_SEND_FAILED);
-                        }
-                    }
-                    else if (content_len > 0)
-                    {
-                        /* Codes_SRS_UHTTP_07_053: [ Then uhttp_client_dowork shall use xio_send to transmit the content of the http request. ] */
-                        if (write_data_line(http_data, BUFFER_u_char(send_data->content), content_len) != 0)
-                        {
-                            LogError("Failure writing content buffer");
-                            if (http_data->on_error)
-                            {
-                                http_data->on_error(http_data->error_user_ctx, HTTP_CALLBACK_REASON_SEND_FAILED);
-                            }
-                        }
-                    }
+                    /* Codes_SRS_UHTTP_07_053: [ Then uhttp_client_dowork shall use xio_send to transmit the content of the http request. ] */
+                    bool send_failed = send_http_data(http_data, send_data->request_type, STRING_c_str(send_data->relative_path), send_data->header_line) != 0 ||
+                        (content_len > 0 && write_data_line(http_data, BUFFER_u_char(send_data->content), content_len) != 0);
 
                     /* Codes_SRS_UHTTP_07_046: [ http_client_dowork shall free resouces queued to send to the http endpoint. ] */
                     STRING_delete(send_data->relative_path);
                     BUFFER_delete(send_data->content);
                     STRING_delete(send_data->header_line);
                     free(send_data);
+                    if (send_failed)
+                    {
+                        LogError("Failure writing HTTP request");
+                        fail_connection(http_data, HTTP_CALLBACK_REASON_SEND_FAILED);
+                    }
                 }
-                (void)singlylinkedlist_remove(http_data->data_list, pending_list_item);
             }
         }
     }
