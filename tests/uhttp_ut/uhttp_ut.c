@@ -2111,6 +2111,22 @@ TEST_FUNCTION(uhttp_client_onBytesReceived_waits_for_complete_trailer_section)
     uhttp_client_destroy(clientHandle);
 }
 
+TEST_FUNCTION(uhttp_client_onBytesReceived_rejects_empty_trailer_field_name)
+{
+    static const unsigned char response[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n: value\r\n\r\n";
+    HTTP_CLIENT_HANDLE clientHandle = uhttp_client_create(TEST_INTERFACE_DESC, TEST_CREATE_PARAM, on_error_callback, TEST_ERROR_CONTEXT);
+    (void)uhttp_client_open(clientHandle, TEST_HOST_NAME, TEST_PORT_NUM, on_connection_callback, TEST_CONNECT_CONTEXT);
+    (void)uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, NULL, 0, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
+    start_receiving_response(clientHandle);
+
+    g_onBytesRecv(g_onBytesRecv_ctx, response, sizeof(response) - 1);
+
+    ASSERT_ARE_EQUAL(HTTP_CALLBACK_REASON, HTTP_CALLBACK_REASON_PARSING_ERROR, g_http_cb_reason);
+
+    uhttp_client_close(clientHandle, on_closed_callback, NULL);
+    uhttp_client_destroy(clientHandle);
+}
+
 TEST_FUNCTION(uhttp_client_onBytesReceived_small_ex_fail)
 {
     // arrange
