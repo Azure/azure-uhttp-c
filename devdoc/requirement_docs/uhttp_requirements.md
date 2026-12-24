@@ -220,7 +220,7 @@ static void on_bytes_received(void* context, const unsigned char* buffer, size_t
 
 **SRS_UHTTP_07_057: [** Once the response is stored `on_bytes_received` shall free the bytes that are stored and shrink the stored bytes buffer. **]**
 
-**SRS_UHTTP_07_058: [** The terminating chunk and trailer section shall complete the response. Bytes remaining after the trailer section shall cause a parsing error. **]**
+**SRS_UHTTP_07_058: [** The terminating chunk and trailer section shall complete the response. An empty trailer field name or bytes remaining after the trailer section shall cause a parsing error. Trailer fields are not merged into the response headers. **]**
 
 **SRS_UHTTP_07_059: [** `on_bytes_received` shall loop throught the stored data to find the /r/n separator. **]**
 

@@ -522,7 +522,8 @@ static RESPONSE_MESSAGE_STATE finish_chunked_body(const unsigned char* start, co
             LogError("Unexpected data after the HTTP response");
             return state_error;
         }
-        if (memchr(start, ':', newline - start) == NULL)
+        const unsigned char* colon = memchr(start, ':', newline - start);
+        if (colon == NULL || colon == start)
         {
             LogError("Invalid HTTP trailer field");
             return state_error;
