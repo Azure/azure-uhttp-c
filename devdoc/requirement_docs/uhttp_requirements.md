@@ -174,7 +174,7 @@ uhttp_client_dowork executes the http work that includes sends and receives.
 
 **SRS_UHTTP_07_037: [** `uhttp_client_dowork` shall call the underlying xio_dowork function. **]**
 
-**SRS_UHTTP_07_016: [** `uhttp_client_dowork` shall iterate through the queued Data using the xio interface to send the http request in the following ways... **]**
+**SRS_UHTTP_07_016: [** `uhttp_client_dowork` shall send one queued request when connected and no response is outstanding. **]**
 
 **SRS_UHTTP_07_052: [** `uhttp_client_dowork` shall call xio_send to transmits the header information... **]**
 
@@ -206,6 +206,18 @@ static void on_bytes_received(void* context, const unsigned char* buffer, size_t
 
 **SRS_UHTTP_07_048: [** If any error is encountered `on_bytes_received` shall set the stop processing the request. **]**
 
+**SRS_UHTTP_07_062: [** A response shall only be accepted for a sent request. Data received on an idle connection shall report a parsing error and prevent further requests until the connection is closed and reopened. **]**
+
+**SRS_UHTTP_07_063: [** A sent request shall complete at most once. **]**
+
+**SRS_UHTTP_07_064: [** A 1xx interim response other than 101 shall be skipped and the request shall complete with the final response. **]**
+
+**SRS_UHTTP_07_065: [** A 204 or 304 response shall have no body. **]**
+
+**SRS_UHTTP_07_066: [** A parsing error shall complete the request with HTTP_CALLBACK_REASON_PARSING_ERROR and prevent further requests until the connection is closed and reopened. **]**
+
+**SRS_UHTTP_07_067: [** A send failure (including an asynchronous `IO_SEND_ERROR`) or I/O failure shall call `on_error` once and prevent further requests until the connection is closed and reopened. Requests sent or queued before the failure shall not complete. Failures after close or after an earlier failure shall not be reported. **]**
+
 ### Chunk Response
 
 **SRS_UHTTP_07_054: [** If the http header does not include a content length then it indicates a chunk response. **]**
@@ -216,7 +228,7 @@ static void on_bytes_received(void* context, const unsigned char* buffer, size_t
 
 **SRS_UHTTP_07_057: [** Once the response is stored `on_bytes_received` shall free the bytes that are stored and shrink the stored bytes buffer. **]**
 
-**SRS_UHTTP_07_058: [** Once a chunk size value of 0 is encountered `on_bytes_received` shall call the on_request_callback with the http message **]**
+**SRS_UHTTP_07_058: [** The terminating chunk and a complete trailer section shall complete the response. A trailer line without a `:`, an empty trailer field name, or bytes remaining after the trailer section shall cause a parsing error. Trailer fields are not merged into the response headers. **]**
 
 **SRS_UHTTP_07_059: [** `on_bytes_received` shall loop throught the stored data to find the /r/n separator. **]**
 
