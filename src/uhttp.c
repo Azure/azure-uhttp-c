@@ -45,12 +45,15 @@ typedef enum RESPONSE_MESSAGE_STATE_TAG
     state_process_headers,
     state_process_body,
     state_process_chunked_body,
+    state_process_trailers,
 
     state_send_user_callback,
 
     state_closing,
     state_closed,
+    /** The response failed to parse, or xio_open failed; uhttp_client_open is allowed. */
     state_error,
+    /** The connection cannot be reused; uhttp_client_close is required before uhttp_client_open. */
     state_failed
 } RESPONSE_MESSAGE_STATE;
 
@@ -64,6 +67,8 @@ typedef struct HTTP_RECV_DATA_TAG
     BUFFER_HANDLE msg_body;
     size_t total_body_len;
     BUFFER_HANDLE accrual_buff;
+    /** Offset in accrual_buff past the trailer lines already validated. */
+    size_t trailer_scan_offset;
     bool chunked_reply;
 } HTTP_RECV_DATA;
 
@@ -96,7 +101,8 @@ typedef struct HTTP_SEND_DATA_TAG
     STRING_HANDLE relative_path;
     STRING_HANDLE header_line;
     BUFFER_HANDLE content;
-    HTTP_RECV_DATA response;
+    ON_HTTP_REQUEST_CALLBACK on_request_callback;
+    void* callback_ctx;
 } HTTP_SEND_DATA;
 
 static void send_complete_callback(void* context, IO_SEND_RESULT send_result)
@@ -164,6 +170,12 @@ static int process_status_code_line(const unsigned char* buffer, size_t len, siz
         }
         else if (buffer[index] == '\n')
         {
+            // A status line may omit the reason phrase and the space before it.
+            if (spaceFound == 1 && (size_t)(initSpace - (const char*)buffer) + 3 <= index)
+            {
+                (void)memcpy(status_code, initSpace, 3);
+                status_code[3] = '\0';
+            }
             *statusLen = (int)atol(status_code);
             if (index < len)
             {
@@ -180,9 +192,13 @@ static int process_status_code_line(const unsigned char* buffer, size_t len, siz
     return result;
 }
 
-static int process_header_line(const unsigned char* buffer, size_t len, size_t* position, HTTP_HEADERS_HANDLE resp_header, size_t* contentLen, bool* isChunked)
+/**
+ * @brief Parses complete header lines from buffer into resp_header.
+ * @return 0 when the buffer holds no invalid line (complete or not), MU_FAILURE on an invalid line or allocation failure.
+ */
+static int process_header_line(const unsigned char* buffer, size_t len, size_t* position, HTTP_HEADERS_HANDLE resp_header, size_t* contentLen, bool* isChunked, bool* isComplete)
 {
-    int result = MU_FAILURE;
+    int result = 0;
     size_t index;
     const unsigned char* targetPos = buffer;
     bool crlfEncounted = false;
@@ -302,7 +318,7 @@ static int process_header_line(const unsigned char* buffer, size_t len, size_t* 
                 {
                     *position = index;
                 }
-                result = 0;
+                *isComplete = true;
                 break;
             }
             else
@@ -469,33 +485,74 @@ static int convert_char_to_hex(const unsigned char* hexText, size_t len)
     return result;
 }
 
-static int setup_init_recv_msg(HTTP_RECV_DATA* recv_msg)
+/**
+ * @brief Validates the complete trailer lines that start at @p *scan_offset and advances it past them.
+ * @return state_process_trailers while the trailer section is incomplete, state_send_user_callback
+ *         when it ends exactly at @p length, otherwise state_error.
+ */
+static RESPONSE_MESSAGE_STATE parse_trailer_section(const unsigned char* buffer, size_t length, size_t* scan_offset)
+{
+    RESPONSE_MESSAGE_STATE result = state_process_trailers;
+    while (result == state_process_trailers && *scan_offset < length)
+    {
+        const unsigned char* line = buffer + *scan_offset;
+        const unsigned char* newline = memchr(line, '\n', length - *scan_offset);
+        if (newline == NULL)
+        {
+            break;
+        }
+
+        size_t line_length = (size_t)(newline - line);
+        if (line_length > 0 && line[line_length - 1] == '\r')
+        {
+            line_length--;
+        }
+
+        if (line_length == 0)
+        {
+            if (newline + 1 == buffer + length)
+            {
+                result = state_send_user_callback;
+            }
+            else
+            {
+                LogError("Unexpected data after the HTTP response");
+                result = state_error;
+            }
+        }
+        else
+        {
+            const unsigned char* colon = memchr(line, ':', line_length);
+            if (colon == NULL || colon == line)
+            {
+                LogError("Invalid HTTP trailer field");
+                result = state_error;
+            }
+            else
+            {
+                *scan_offset = (size_t)(newline + 1 - buffer);
+            }
+        }
+    }
+    return result;
+}
+
+/**
+ * @brief Drops a 1xx interim response so the final response for the same request is parsed next.
+ * @return 0 on success, MU_FAILURE if the header collection cannot be recreated.
+ */
+static int discard_interim_response(HTTP_RECV_DATA* recv_msg)
 {
     int result;
+    HTTPHeaders_Free(recv_msg->resp_header);
     recv_msg->status_code = 0;
-    recv_msg->recv_state = state_initial;
     recv_msg->total_body_len = 0;
-    if (recv_msg->resp_header != NULL)
-    {
-        HTTPHeaders_Free(recv_msg->resp_header);
-    }
-    if (recv_msg->msg_body != NULL)
-    {
-        BUFFER_delete(recv_msg->msg_body);
-    }
+    recv_msg->chunked_reply = false;
+    recv_msg->recv_state = state_process_status_line;
     if ((recv_msg->resp_header = HTTPHeaders_Alloc()) == NULL)
     {
-        /* Codes_SRS_UHTTP_07_017: [If any failure encountered http_client_execute_request shall return HTTP_CLIENT_ERROR] */
-        LogError("Failure allocating http http_data items");
-        result = HTTP_CLIENT_ERROR;
-    }
-    else if ((recv_msg->msg_body = BUFFER_new()) == NULL)
-    {
-        /* Codes_SRS_UHTTP_07_017: [If any failure encountered http_client_execute_request shall return HTTP_CLIENT_ERROR] */
-        LogError("Failure allocating http data items");
-        HTTPHeaders_Free(recv_msg->resp_header);
-        recv_msg->resp_header = NULL;
-        result = HTTP_CLIENT_ERROR;
+        LogError("Failure creating Http header.");
+        result = MU_FAILURE;
     }
     else
     {
@@ -504,37 +561,51 @@ static int setup_init_recv_msg(HTTP_RECV_DATA* recv_msg)
     return result;
 }
 
-static RESPONSE_MESSAGE_STATE finish_chunked_body(const unsigned char* start, const unsigned char* end)
+/**
+ * @brief Frees the queued requests and any partially received response, without calling their callbacks.
+ */
+static void free_queued_requests_and_response(HTTP_CLIENT_HANDLE_DATA* http_data)
 {
-    while (start < end)
+    LIST_ITEM_HANDLE pending_list_item;
+    while ((pending_list_item = singlylinkedlist_get_head_item(http_data->data_list)) != NULL)
     {
-        const unsigned char* newline = memchr(start, '\n', end - start);
-        if (newline == NULL)
+        HTTP_SEND_DATA* send_data = (HTTP_SEND_DATA*)singlylinkedlist_item_get_value(pending_list_item);
+        if (send_data != NULL)
         {
-            break;
+            STRING_delete(send_data->relative_path);
+            BUFFER_delete(send_data->content);
+            STRING_delete(send_data->header_line);
+            free(send_data);
         }
-        if (newline == start || (newline == start + 1 && *start == '\r'))
-        {
-            if (newline + 1 == end)
-            {
-                return state_send_user_callback;
-            }
-            LogError("Unexpected data after the HTTP response");
-            return state_error;
-        }
-        const unsigned char* colon = memchr(start, ':', newline - start);
-        if (colon == NULL || colon == start)
-        {
-            LogError("Invalid HTTP trailer field");
-            return state_error;
-        }
-        start = newline + 1;
+        singlylinkedlist_remove(http_data->data_list, pending_list_item);
     }
-    return state_process_chunked_body;
+
+    http_data->recv_msg.on_request_callback = NULL;
+    /* Codes_SRS_UHTTP_07_011: [http_client_close shall free any HTTPHeader object that has not been freed] */
+    if (http_data->recv_msg.resp_header != NULL)
+    {
+        HTTPHeaders_Free(http_data->recv_msg.resp_header);
+        http_data->recv_msg.resp_header = NULL;
+    }
+    if (http_data->recv_msg.msg_body != NULL)
+    {
+        BUFFER_delete(http_data->recv_msg.msg_body);
+        http_data->recv_msg.msg_body = NULL;
+    }
+    if (http_data->recv_msg.accrual_buff != NULL)
+    {
+        BUFFER_delete(http_data->recv_msg.accrual_buff);
+        http_data->recv_msg.accrual_buff = NULL;
+    }
 }
 
+/**
+ * @brief Marks the connection unusable until it is closed and reopened, then reports @p reason via on_error.
+ * @remarks Must be the caller's last access to @p http_data: on_error may close or destroy the client.
+ */
 static void fail_connection(HTTP_CLIENT_HANDLE_DATA* http_data, HTTP_CALLBACK_REASON reason)
 {
+    /* Codes_SRS_UHTTP_07_067: [ A send or I/O failure shall call on_error and prevent further requests until the connection is closed and reopened. ] */
     http_data->connected = 0;
     http_data->recv_msg.recv_state = state_failed;
     if (http_data->on_error != NULL)
@@ -570,55 +641,94 @@ static void on_bytes_received(void* context, const unsigned char* buffer, size_t
         }
 
         // Put the data in the buffer
-        if (BUFFER_append_build(http_data->recv_msg.accrual_buff, buffer, len) != 0)
+        if (http_data->recv_msg.recv_state != state_error && BUFFER_append_build(http_data->recv_msg.accrual_buff, buffer, len) != 0)
         {
             /* Codes_SRS_UHTTP_07_048: [ If any error is encountered on_bytes_received shall set the state to error. ] */
             LogError("Failure appending bytes to buffer.");
             http_data->recv_msg.recv_state = state_error;
         }
 
-        if (http_data->recv_msg.recv_state == state_process_status_line)
+        bool interim_response_discarded;
+        do
         {
-            size_t index = 0;
-            const unsigned char* stored_bytes = BUFFER_u_char(http_data->recv_msg.accrual_buff);
-            size_t stored_len = BUFFER_length(http_data->recv_msg.accrual_buff);
-
-            int lineComplete = process_status_code_line(stored_bytes, stored_len, &index, &http_data->recv_msg.status_code);
-            if (lineComplete == 0 && http_data->recv_msg.status_code > 0)
+            interim_response_discarded = false;
+            if (http_data->recv_msg.recv_state == state_process_status_line)
             {
-                if (BUFFER_shrink(http_data->recv_msg.accrual_buff, index, false) != 0)
+                size_t index = 0;
+                const unsigned char* stored_bytes = BUFFER_u_char(http_data->recv_msg.accrual_buff);
+                size_t stored_len = BUFFER_length(http_data->recv_msg.accrual_buff);
+
+                if (process_status_code_line(stored_bytes, stored_len, &index, &http_data->recv_msg.status_code) == 0)
+                {
+                    if (http_data->recv_msg.status_code <= 0)
+                    {
+                        LogError("Invalid HTTP status line.");
+                        http_data->recv_msg.recv_state = state_error;
+                    }
+                    // Keep the status line's '\n' so a header section without fields still ends in "\n\r\n".
+                    else if (BUFFER_shrink(http_data->recv_msg.accrual_buff, index - 1, false) != 0)
+                    {
+                        LogError("Failure appending bytes to buffer.");
+                        http_data->recv_msg.recv_state = state_error;
+                    }
+                    else
+                    {
+                        http_data->recv_msg.recv_state = state_process_headers;
+                    }
+                }
+            }
+
+            if (http_data->recv_msg.recv_state == state_process_headers)
+            {
+                size_t index = 0;
+                bool header_section_complete = false;
+                const unsigned char* stored_bytes = BUFFER_u_char(http_data->recv_msg.accrual_buff);
+                size_t stored_len = BUFFER_length(http_data->recv_msg.accrual_buff);
+                int status_code = http_data->recv_msg.status_code;
+
+                if (process_header_line(stored_bytes, stored_len, &index, http_data->recv_msg.resp_header, &http_data->recv_msg.total_body_len, &http_data->recv_msg.chunked_reply, &header_section_complete) != 0)
+                {
+                    LogError("Invalid HTTP header section.");
+                    http_data->recv_msg.recv_state = state_error;
+                }
+                else if (index > 0 && BUFFER_shrink(http_data->recv_msg.accrual_buff, index, false) != 0)
                 {
                     LogError("Failure appending bytes to buffer.");
                     http_data->recv_msg.recv_state = state_error;
                 }
-                else
+                else if (!header_section_complete)
                 {
-                    http_data->recv_msg.recv_state = state_process_headers;
+                    // Wait for the rest of the header section.
                 }
-            }
-        }
-
-        if (http_data->recv_msg.recv_state == state_process_headers)
-        {
-            size_t index = 0;
-            const unsigned char* stored_bytes = BUFFER_u_char(http_data->recv_msg.accrual_buff);
-            size_t stored_len = BUFFER_length(http_data->recv_msg.accrual_buff);
-
-            int headerComplete = process_header_line(stored_bytes, stored_len, &index, http_data->recv_msg.resp_header, &http_data->recv_msg.total_body_len, &http_data->recv_msg.chunked_reply);
-            if (headerComplete == 0)
-            {
-                if (http_data->recv_msg.total_body_len == 0)
+                /* Codes_SRS_UHTTP_07_064: [ A 1xx interim response other than 101 shall be skipped and the request shall complete with the final response. ] */
+                else if (status_code >= 100 && status_code < 200 && status_code != 101)
                 {
-                    if (http_data->recv_msg.chunked_reply)
+                    if (discard_interim_response(&http_data->recv_msg) != 0)
                     {
-
-                        /* Codes_SRS_UHTTP_07_054: [ If the http header does not include a content length then it indicates a chunk response. ] */
-                        http_data->recv_msg.recv_state = state_process_chunked_body;
+                        http_data->recv_msg.recv_state = state_error;
                     }
                     else
                     {
-                        // Content len is 0 so we are finished with the body
-                        http_data->recv_msg.recv_state = state_send_user_callback;
+                        interim_response_discarded = true;
+                    }
+                }
+                /* Codes_SRS_UHTTP_07_065: [ A 204 or 304 response shall have no body. ] */
+                else if (status_code == 204 || status_code == 304 ||
+                    (http_data->recv_msg.total_body_len == 0 && !http_data->recv_msg.chunked_reply))
+                {
+                    http_data->recv_msg.recv_state = state_send_user_callback;
+                }
+                else if (http_data->recv_msg.chunked_reply)
+                {
+                    /* Codes_SRS_UHTTP_07_054: [ If the http header does not include a content length then it indicates a chunk response. ] */
+                    if ((http_data->recv_msg.msg_body = BUFFER_new()) == NULL)
+                    {
+                        LogError("Failure creating chunked body buffer.");
+                        http_data->recv_msg.recv_state = state_error;
+                    }
+                    else
+                    {
+                        http_data->recv_msg.recv_state = state_process_chunked_body;
                     }
                 }
                 else
@@ -626,15 +736,7 @@ static void on_bytes_received(void* context, const unsigned char* buffer, size_t
                     http_data->recv_msg.recv_state = state_process_body;
                 }
             }
-            if (index > 0)
-            {
-                if (BUFFER_shrink(http_data->recv_msg.accrual_buff, index, false) != 0)
-                {
-                    LogError("Failure appending bytes to buffer.");
-                    http_data->recv_msg.recv_state = state_error;
-                }
-            }
-        }
+        } while (interim_response_discarded);
 
         if (http_data->recv_msg.recv_state == state_process_body)
         {
@@ -693,7 +795,8 @@ static void on_bytes_received(void* context, const unsigned char* buffer, size_t
                     if (data_length == 0)
                     {
                         /* Codes_SRS_UHTTP_07_058: [ The terminating chunk and trailer section shall complete the response. ] */
-                        http_data->recv_msg.recv_state = finish_chunked_body(iterator + 1, initial_pos + accural_len);
+                        http_data->recv_msg.trailer_scan_offset = (size_t)(iterator + 1 - initial_pos);
+                        http_data->recv_msg.recv_state = state_process_trailers;
                         break;
                     }
                     else if ((data_length + HTTP_CRLF_LEN) < accural_len - (iterator - initial_pos))
@@ -758,6 +861,14 @@ static void on_bytes_received(void* context, const unsigned char* buffer, size_t
             }
         }
 
+        if (http_data->recv_msg.recv_state == state_process_trailers)
+        {
+            /* Codes_SRS_UHTTP_07_058: [ Bytes remaining after the trailer section shall cause a parsing error. ] */
+            const unsigned char* stored_bytes = BUFFER_u_char(http_data->recv_msg.accrual_buff);
+            size_t stored_len = BUFFER_length(http_data->recv_msg.accrual_buff);
+            http_data->recv_msg.recv_state = parse_trailer_section(stored_bytes, stored_len, &http_data->recv_msg.trailer_scan_offset);
+        }
+
         if (http_data->recv_msg.recv_state == state_send_user_callback || http_data->recv_msg.recv_state == state_error)
         {
             const unsigned char* reply_data = NULL;
@@ -804,6 +915,7 @@ static void on_bytes_received(void* context, const unsigned char* buffer, size_t
             }
             else
             {
+                /* Codes_SRS_UHTTP_07_066: [ A parsing error shall complete the request with HTTP_CALLBACK_REASON_PARSING_ERROR and prevent further requests until the connection is closed and reopened. ] */
                 http_data->connected = 0;
                 http_data->recv_msg.recv_state = state_failed;
             }
@@ -1152,6 +1264,7 @@ void uhttp_client_destroy(HTTP_CLIENT_HANDLE handle)
             free(handle->host_name);
             handle->host_name = NULL;
         }
+        free_queued_requests_and_response(handle);
         singlylinkedlist_destroy(handle->data_list);
         xio_destroy(handle->xio_handle);
         free(handle->certificate);
@@ -1273,45 +1386,12 @@ void uhttp_client_close(HTTP_CLIENT_HANDLE handle, ON_HTTP_CLOSED_CALLBACK on_cl
         /* Codes_SRS_UHTTP_07_010: [If the xio_handle is NOT NULL http_client_close shall call xio_close to close the handle] */
         (void)xio_close(http_data->xio_handle, on_xio_close_complete, http_data);
 
-        LIST_ITEM_HANDLE pending_list_item;
-        while ((pending_list_item = singlylinkedlist_get_head_item(http_data->data_list)) != NULL)
-        {
-            HTTP_SEND_DATA* send_data = (HTTP_SEND_DATA*)singlylinkedlist_item_get_value(pending_list_item);
-            if (send_data != NULL)
-            {
-                STRING_delete(send_data->relative_path);
-                BUFFER_delete(send_data->content);
-                STRING_delete(send_data->header_line);
-                HTTPHeaders_Free(send_data->response.resp_header);
-                BUFFER_delete(send_data->response.msg_body);
-                free(send_data);
-            }
-            singlylinkedlist_remove(http_data->data_list, pending_list_item);
-        }
-
+        free_queued_requests_and_response(http_data);
         http_data->recv_msg.status_code = 0;
         http_data->recv_msg.recv_state = state_closed;
-        http_data->recv_msg.on_request_callback = NULL;
         http_data->recv_msg.total_body_len = 0;
         free(http_data->host_name);
         http_data->host_name = NULL;
-
-        /* Codes_SRS_UHTTP_07_011: [http_client_close shall free any HTTPHeader object that has not been freed] */
-        if (http_data->recv_msg.resp_header != NULL)
-        {
-            HTTPHeaders_Free(http_data->recv_msg.resp_header);
-            http_data->recv_msg.resp_header = NULL;
-        }
-        if (http_data->recv_msg.msg_body != NULL)
-        {
-            BUFFER_delete(http_data->recv_msg.msg_body);
-            http_data->recv_msg.msg_body = NULL;
-        }
-        if (http_data->recv_msg.accrual_buff != NULL)
-        {
-            BUFFER_delete(http_data->recv_msg.accrual_buff);
-            http_data->recv_msg.accrual_buff = NULL;
-        }
     }
 }
 
@@ -1328,81 +1408,72 @@ HTTP_CLIENT_RESULT uhttp_client_execute_request(HTTP_CLIENT_HANDLE handle, HTTP_
         result = HTTP_CLIENT_INVALID_ARG;
         LogError("Invalid parameter sent to execute_request");
     }
+    else if (handle->recv_msg.recv_state == state_failed)
+    {
+        /* Codes_SRS_UHTTP_07_066: [ A parsing error shall ... prevent further requests until the connection is closed and reopened. ] */
+        /* Codes_SRS_UHTTP_07_067: [ A send or I/O failure shall ... prevent further requests until the connection is closed and reopened. ] */
+        result = HTTP_CLIENT_INVALID_STATE;
+        LogError("The connection failed; close and reopen it before executing a request");
+    }
     else
     {
         HTTP_CLIENT_HANDLE_DATA* http_data = (HTTP_CLIENT_HANDLE_DATA*)handle;
-
-        HTTP_RECV_DATA response = { 0 };
-        response.on_request_callback = on_request_callback;
-        response.user_ctx = callback_ctx;
-        if (setup_init_recv_msg(&response) != 0)
+        HTTP_SEND_DATA* send_data = (HTTP_SEND_DATA*)malloc(sizeof(HTTP_SEND_DATA));
+        if (send_data == NULL)
         {
             /* Codes_SRS_UHTTP_07_017: [If any failure encountered http_client_execute_request shall return HTTP_CLIENT_ERROR] */
-            LogError("Failure allocating http http_data items");
+            LogError("Failure allocating http data items");
             result = HTTP_CLIENT_ERROR;
         }
         else
         {
-            HTTP_SEND_DATA* send_data = (HTTP_SEND_DATA*)malloc(sizeof(HTTP_SEND_DATA));
-            if (send_data == NULL)
+            memset(send_data, 0, sizeof(HTTP_SEND_DATA));
+            /* Codes_SRS_UHTTP_07_041: [HTTP_CLIENT_REQUEST_TYPE shall support all request types specified under section 9.1.2 in the spec.] */
+            send_data->request_type = request_type;
+            send_data->on_request_callback = on_request_callback;
+            send_data->callback_ctx = callback_ctx;
+            if ( (content_len > 0) && (send_data->content = BUFFER_create(content, content_len)) == NULL)
             {
-                LogError("Failure allocating http data items");
+                LogError("Failure allocating content buffer");
+                result = HTTP_CLIENT_ERROR;
+                free(send_data);
+            }
+            else if ((send_data->header_line = STRING_new()) == NULL)
+            {
+                LogError("Failure allocating content buffer");
+                result = HTTP_CLIENT_ERROR;
+                BUFFER_delete(send_data->content);
+                free(send_data);
+            }
+            else if (construct_http_headers(http_header_handle, content_len, send_data->header_line, false, http_data->host_name, http_data->port_num))
+            {
+                LogError("Failure allocating content buffer");
+                result = HTTP_CLIENT_ERROR;
+                BUFFER_delete(send_data->content);
+                STRING_delete(send_data->header_line);
+                free(send_data);
+            }
+            else if ((list_item = singlylinkedlist_add(http_data->data_list, send_data)) == NULL)
+            {
+                STRING_delete(send_data->header_line);
+                BUFFER_delete(send_data->content);
+                LogError("Failure adding send data to list");
+                result = HTTP_CLIENT_ERROR;
+                free(send_data);
+            }
+            else if ((send_data->relative_path = STRING_construct(relative_path == NULL ? "/" : relative_path)) == NULL)
+            {
+                (void)singlylinkedlist_remove(http_data->data_list, list_item);
+                STRING_delete(send_data->header_line);
+                BUFFER_delete(send_data->content);
+                LogError("Failure allocating relative path buffer");
+                free(send_data);
                 result = HTTP_CLIENT_ERROR;
             }
             else
             {
-                memset(send_data, 0, sizeof(HTTP_SEND_DATA));
-                /* Codes_SRS_UHTTP_07_041: [HTTP_CLIENT_REQUEST_TYPE shall support all request types specified under section 9.1.2 in the spec.] */
-                send_data->request_type = request_type;
-                if ( (content_len > 0) && (send_data->content = BUFFER_create(content, content_len)) == NULL)
-                {
-                    LogError("Failure allocating content buffer");
-                    result = HTTP_CLIENT_ERROR;
-                    free(send_data);
-                }
-                else if ((send_data->header_line = STRING_new()) == NULL)
-                {
-                    LogError("Failure allocating content buffer");
-                    result = HTTP_CLIENT_ERROR;
-                    BUFFER_delete(send_data->content);
-                    free(send_data);
-                }
-                else if (construct_http_headers(http_header_handle, content_len, send_data->header_line, false, http_data->host_name, http_data->port_num))
-                {
-                    LogError("Failure allocating content buffer");
-                    result = HTTP_CLIENT_ERROR;
-                    BUFFER_delete(send_data->content);
-                    STRING_delete(send_data->header_line);
-                    free(send_data);
-                }
-                else if ((list_item = singlylinkedlist_add(http_data->data_list, send_data)) == NULL)
-                {
-                    STRING_delete(send_data->header_line);
-                    BUFFER_delete(send_data->content);
-                    LogError("Failure adding send data to list");
-                    result = HTTP_CLIENT_ERROR;
-                    free(send_data);
-                }
-                else if ((send_data->relative_path = STRING_construct(relative_path == NULL ? "/" : relative_path)) == NULL)
-                {
-                    (void)singlylinkedlist_remove(http_data->data_list, list_item);
-                    STRING_delete(send_data->header_line);
-                    BUFFER_delete(send_data->content);
-                    LogError("Failure allocating relative path buffer");
-                    free(send_data);
-                    result = HTTP_CLIENT_ERROR;
-                }
-                else
-                {
-                    send_data->response = response;
-                    /* Codes_SRS_UHTTP_07_018: [upon success http_client_execute_request shall return HTTP_CLIENT_OK.] */
-                    result = HTTP_CLIENT_OK;
-                }
-            }
-            if (result != HTTP_CLIENT_OK)
-            {
-                BUFFER_delete(response.msg_body);
-                HTTPHeaders_Free(response.resp_header);
+                /* Codes_SRS_UHTTP_07_018: [upon success http_client_execute_request shall return HTTP_CLIENT_OK.] */
+                result = HTTP_CLIENT_OK;
             }
         }
     }
@@ -1432,7 +1503,9 @@ void uhttp_client_dowork(HTTP_CLIENT_HANDLE handle)
                 }
                 else
                 {
-                    http_data->recv_msg = send_data->response;
+                    http_data->recv_msg.on_request_callback = send_data->on_request_callback;
+                    http_data->recv_msg.user_ctx = send_data->callback_ctx;
+                    http_data->recv_msg.recv_state = state_open;
                     size_t content_len = BUFFER_length(send_data->content);
                     /* Codes_SRS_UHTTP_07_052: [uhttp_client_dowork shall call xio_send to transmits the header information... ] */
                     /* Codes_SRS_UHTTP_07_053: [ Then uhttp_client_dowork shall use xio_send to transmit the content of the http request. ] */

@@ -210,6 +210,14 @@ static void on_bytes_received(void* context, const unsigned char* buffer, size_t
 
 **SRS_UHTTP_07_063: [** A sent request shall complete at most once. **]**
 
+**SRS_UHTTP_07_064: [** A 1xx interim response other than 101 shall be skipped and the request shall complete with the final response. **]**
+
+**SRS_UHTTP_07_065: [** A 204 or 304 response shall have no body. **]**
+
+**SRS_UHTTP_07_066: [** A parsing error shall complete the request with HTTP_CALLBACK_REASON_PARSING_ERROR and prevent further requests until the connection is closed and reopened. **]**
+
+**SRS_UHTTP_07_067: [** A send or I/O failure shall call `on_error` and prevent further requests until the connection is closed and reopened. Requests sent or queued before the failure shall not complete. **]**
+
 ### Chunk Response
 
 **SRS_UHTTP_07_054: [** If the http header does not include a content length then it indicates a chunk response. **]**
@@ -220,7 +228,7 @@ static void on_bytes_received(void* context, const unsigned char* buffer, size_t
 
 **SRS_UHTTP_07_057: [** Once the response is stored `on_bytes_received` shall free the bytes that are stored and shrink the stored bytes buffer. **]**
 
-**SRS_UHTTP_07_058: [** The terminating chunk and trailer section shall complete the response. An empty trailer field name or bytes remaining after the trailer section shall cause a parsing error. Trailer fields are not merged into the response headers. **]**
+**SRS_UHTTP_07_058: [** The terminating chunk and a complete trailer section shall complete the response. A trailer line without a `:`, an empty trailer field name, or bytes remaining after the trailer section shall cause a parsing error. Trailer fields are not merged into the response headers. **]**
 
 **SRS_UHTTP_07_059: [** `on_bytes_received` shall loop throught the stored data to find the /r/n separator. **]**
 
