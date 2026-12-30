@@ -216,7 +216,7 @@ static void on_bytes_received(void* context, const unsigned char* buffer, size_t
 
 **SRS_UHTTP_07_066: [** A parsing error shall complete the request with HTTP_CALLBACK_REASON_PARSING_ERROR and prevent further requests until the connection is closed and reopened. **]**
 
-**SRS_UHTTP_07_067: [** A send or I/O failure shall call `on_error` and prevent further requests until the connection is closed and reopened. Requests sent or queued before the failure shall not complete. **]**
+**SRS_UHTTP_07_067: [** A send failure (including an asynchronous `IO_SEND_ERROR`) or I/O failure shall call `on_error` once and prevent further requests until the connection is closed and reopened. Requests sent or queued before the failure shall not complete. Failures after close or after an earlier failure shall not be reported. **]**
 
 ### Chunk Response
 

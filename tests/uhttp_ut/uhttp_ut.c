@@ -89,6 +89,7 @@ extern "C" {
 static ON_BYTES_RECEIVED g_onBytesRecv = NULL;
 static void* g_onBytesRecv_ctx = NULL;
 static ON_SEND_COMPLETE g_on_xio_send_complete;
+static void* g_on_xio_send_complete_ctx;
 static ON_IO_ERROR g_on_io_error = NULL;
 static void* g_on_io_error_ctx = NULL;
 
@@ -289,7 +290,7 @@ static int my_xio_send(XIO_HANDLE xio, const void* buffer, size_t size, ON_SEND_
     (void)buffer;
     (void)size;
     g_on_xio_send_complete = on_send_complete;
-    (void)callback_context;
+    g_on_xio_send_complete_ctx = callback_context;
     return 0;
 }
 
@@ -527,6 +528,7 @@ TEST_SUITE_INITIALIZE(suite_init)
     REGISTER_GLOBAL_MOCK_HOOK(STRING_delete, my_STRING_delete);
     REGISTER_GLOBAL_MOCK_RETURN(STRING_concat, 0);
     REGISTER_GLOBAL_MOCK_FAIL_RETURN(STRING_concat, __LINE__);
+    REGISTER_GLOBAL_MOCK_FAIL_RETURN(STRING_concat_with_STRING, __LINE__);
 
     REGISTER_GLOBAL_MOCK_HOOK(HTTPHeaders_Alloc, my_HTTPHeaders_Alloc);
     REGISTER_GLOBAL_MOCK_FAIL_RETURN(HTTPHeaders_Alloc, NULL);
@@ -1460,14 +1462,10 @@ TEST_FUNCTION(uhttp_client_dowork_no_msg_succeed)
 }
 
 /* Tests_SRS_UHTTP_07_037: [http_client_dowork shall call the underlying xio_dowork function. ] */
+/* Tests_SRS_UHTTP_07_067: [ A send failure ... shall call on_error once and prevent further requests until the connection is closed and reopened. ] */
 TEST_FUNCTION(uhttp_client_dowork_no_msg_fails)
 {
     // arrange
-    HTTP_CLIENT_HANDLE clientHandle = uhttp_client_create(TEST_INTERFACE_DESC, TEST_CREATE_PARAM, on_error_callback, NULL);
-    (void)uhttp_client_open(clientHandle, TEST_HOST_NAME, TEST_PORT_NUM, on_connection_callback, TEST_CONNECT_CONTEXT);
-    g_on_open_complete(g_on_open_complete_context, IO_OPEN_OK);
-    umock_c_reset_all_calls();
-
     int negativeTestsInitResult = umock_c_negative_tests_init();
     ASSERT_ARE_EQUAL(int, 0, negativeTestsInitResult);
 
@@ -1478,21 +1476,35 @@ TEST_FUNCTION(uhttp_client_dowork_no_msg_fails)
     size_t count = umock_c_negative_tests_call_count();
     for (size_t index = 0; index < count; index++)
     {
+        umock_c_negative_tests_reset();
         if (umock_c_negative_tests_can_call_fail(index))
         {
-            (void)uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, NULL, 0, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
+            // Set up outside the expected-call list so only uhttp_client_dowork is matched against it.
+            umock_c_reset_all_calls();
+            g_on_error_count = 0;
+            HTTP_CLIENT_HANDLE clientHandle = uhttp_client_create(TEST_INTERFACE_DESC, TEST_CREATE_PARAM, on_error_callback, TEST_ERROR_CONTEXT);
+            (void)uhttp_client_open(clientHandle, TEST_HOST_NAME, TEST_PORT_NUM, on_connection_callback, TEST_CONNECT_CONTEXT);
+            g_on_open_complete(g_on_open_complete_context, IO_OPEN_OK);
+            HTTP_CLIENT_RESULT httpResult = uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, NULL, 0, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
+            ASSERT_ARE_EQUAL(HTTP_CLIENT_RESULT, HTTP_CLIENT_OK, httpResult, "uhttp_client_dowork failure in test %zu/%zu", index, count);
 
             umock_c_negative_tests_reset();
             umock_c_negative_tests_fail_call(index);
 
             uhttp_client_dowork(clientHandle);
+
+            // assert
+            ASSERT_ARE_EQUAL(size_t, 1, g_on_error_count, "uhttp_client_dowork failure in test %zu/%zu", index, count);
+            ASSERT_ARE_EQUAL(HTTP_CALLBACK_REASON, HTTP_CALLBACK_REASON_SEND_FAILED, g_on_error_reason, "uhttp_client_dowork failure in test %zu/%zu", index, count);
+
+            umock_c_reset_all_calls();
+            uhttp_client_close(clientHandle, on_closed_callback, NULL);
+            uhttp_client_destroy(clientHandle);
         }
     }
 
     // Cleanup
     umock_c_negative_tests_deinit();
-    uhttp_client_close(clientHandle, on_closed_callback, NULL);
-    uhttp_client_destroy(clientHandle);
 }
 
 /* Tests_SRS_UHTTP_07_047: [ If context or buffer is NULL on_bytes_received shall do nothing. ] */
@@ -2285,7 +2297,7 @@ TEST_FUNCTION(uhttp_client_onBytesReceived_parsing_error_fails_connection)
     uhttp_client_destroy(clientHandle);
 }
 
-/* Tests_SRS_UHTTP_07_067: [ A send or I/O failure shall call on_error and prevent further requests until the connection is closed and reopened. Requests sent or queued before the failure shall not complete. ] */
+/* Tests_SRS_UHTTP_07_067: [ A send failure (including an asynchronous IO_SEND_ERROR) or I/O failure shall call on_error once and prevent further requests until the connection is closed and reopened. Requests sent or queued before the failure shall not complete. Failures after close or after an earlier failure shall not be reported. ] */
 TEST_FUNCTION(uhttp_client_dowork_send_failure_reports_error_and_stops_sending)
 {
     HTTP_CLIENT_HANDLE clientHandle = uhttp_client_create(TEST_INTERFACE_DESC, TEST_CREATE_PARAM, on_error_callback, TEST_ERROR_CONTEXT);
@@ -2308,6 +2320,53 @@ TEST_FUNCTION(uhttp_client_dowork_send_failure_reports_error_and_stops_sending)
     STRICT_EXPECTED_CALL(xio_dowork(IGNORED_ARG));
     uhttp_client_dowork(clientHandle);
     ASSERT_ARE_EQUAL(char_ptr, umock_c_get_expected_calls(), umock_c_get_actual_calls());
+
+    uhttp_client_close(clientHandle, on_closed_callback, NULL);
+    uhttp_client_destroy(clientHandle);
+}
+
+/* Tests_SRS_UHTTP_07_067: [ A send failure (including an asynchronous IO_SEND_ERROR) or I/O failure shall call on_error once and prevent further requests until the connection is closed and reopened. Requests sent or queued before the failure shall not complete. Failures after close or after an earlier failure shall not be reported. ] */
+TEST_FUNCTION(uhttp_client_async_send_error_fails_connection_once)
+{
+    HTTP_CLIENT_HANDLE clientHandle = uhttp_client_create(TEST_INTERFACE_DESC, TEST_CREATE_PARAM, on_error_callback, TEST_ERROR_CONTEXT);
+    (void)uhttp_client_open(clientHandle, TEST_HOST_NAME, TEST_PORT_NUM, on_connection_callback, TEST_CONNECT_CONTEXT);
+    (void)uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, NULL, 0, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
+    g_on_open_complete(g_on_open_complete_context, IO_OPEN_OK);
+    uhttp_client_dowork(clientHandle);
+    ASSERT_IS_NOT_NULL(g_on_xio_send_complete);
+
+    g_on_xio_send_complete(g_on_xio_send_complete_ctx, IO_SEND_OK);
+    g_on_xio_send_complete(g_on_xio_send_complete_ctx, IO_SEND_CANCELLED);
+    ASSERT_ARE_EQUAL(size_t, 0, g_on_error_count);
+
+    g_on_xio_send_complete(g_on_xio_send_complete_ctx, IO_SEND_ERROR);
+    ASSERT_ARE_EQUAL(size_t, 1, g_on_error_count);
+    ASSERT_ARE_EQUAL(HTTP_CALLBACK_REASON, HTTP_CALLBACK_REASON_SEND_FAILED, g_on_error_reason);
+    ASSERT_ARE_EQUAL(size_t, 0, g_http_cb_count);
+    HTTP_CLIENT_RESULT httpResult = uhttp_client_execute_request(clientHandle, HTTP_CLIENT_REQUEST_GET, "/", TEST_HTTP_HEADERS_HANDLE, NULL, 0, on_msg_recv_callback, TEST_EXECUTE_CONTEXT);
+    ASSERT_ARE_EQUAL(HTTP_CLIENT_RESULT, HTTP_CLIENT_INVALID_STATE, httpResult);
+
+    g_on_xio_send_complete(g_on_xio_send_complete_ctx, IO_SEND_ERROR);
+    g_on_io_error(g_on_io_error_ctx);
+    ASSERT_ARE_EQUAL(size_t, 1, g_on_error_count);
+
+    uhttp_client_close(clientHandle, on_closed_callback, NULL);
+    uhttp_client_destroy(clientHandle);
+}
+
+/* Tests_SRS_UHTTP_07_067: [ A send failure (including an asynchronous IO_SEND_ERROR) or I/O failure shall call on_error once and prevent further requests until the connection is closed and reopened. Requests sent or queued before the failure shall not complete. Failures after close or after an earlier failure shall not be reported. ] */
+TEST_FUNCTION(uhttp_client_io_error_after_close_not_reported)
+{
+    HTTP_CLIENT_HANDLE clientHandle = uhttp_client_create(TEST_INTERFACE_DESC, TEST_CREATE_PARAM, on_error_callback, TEST_ERROR_CONTEXT);
+    (void)uhttp_client_open(clientHandle, TEST_HOST_NAME, TEST_PORT_NUM, on_connection_callback, TEST_CONNECT_CONTEXT);
+    g_on_open_complete(g_on_open_complete_context, IO_OPEN_OK);
+    uhttp_client_close(clientHandle, on_closed_callback, NULL);
+
+    g_on_io_error(g_on_io_error_ctx);
+
+    ASSERT_ARE_EQUAL(size_t, 0, g_on_error_count);
+    HTTP_CLIENT_RESULT httpResult = uhttp_client_open(clientHandle, TEST_HOST_NAME, TEST_PORT_NUM, on_connection_callback, TEST_CONNECT_CONTEXT);
+    ASSERT_ARE_EQUAL(HTTP_CLIENT_RESULT, HTTP_CLIENT_OK, httpResult);
 
     uhttp_client_close(clientHandle, on_closed_callback, NULL);
     uhttp_client_destroy(clientHandle);

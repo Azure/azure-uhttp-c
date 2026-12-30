@@ -105,10 +105,7 @@ typedef struct HTTP_SEND_DATA_TAG
     void* callback_ctx;
 } HTTP_SEND_DATA;
 
-static void send_complete_callback(void* context, IO_SEND_RESULT send_result)
-{
-    (void)context;(void)send_result;
-}
+static void send_complete_callback(void* context, IO_SEND_RESULT send_result);
 
 static int initialize_received_data(HTTP_CLIENT_HANDLE_DATA* http_data)
 {
@@ -402,7 +399,7 @@ static int write_text_line(HTTP_CLIENT_HANDLE_DATA* http_data, const char* text_
 {
     int result;
 
-    if (xio_send(http_data->xio_handle, text_line, strlen(text_line), send_complete_callback, NULL) != 0)
+    if (xio_send(http_data->xio_handle, text_line, strlen(text_line), send_complete_callback, http_data) != 0)
     {
         LogError("Failure calling xio_send.");
         result = MU_FAILURE;
@@ -421,7 +418,7 @@ static int write_text_line(HTTP_CLIENT_HANDLE_DATA* http_data, const char* text_
 static int write_data_line(HTTP_CLIENT_HANDLE_DATA* http_data, const unsigned char* data_line, size_t length)
 {
     int result;
-    if (xio_send(http_data->xio_handle, data_line, length, send_complete_callback, NULL) != 0)
+    if (xio_send(http_data->xio_handle, data_line, length, send_complete_callback, http_data) != 0)
     {
         LogError("Failure calling xio_send.");
         result = MU_FAILURE;
@@ -601,16 +598,34 @@ static void free_queued_requests_and_response(HTTP_CLIENT_HANDLE_DATA* http_data
 
 /**
  * @brief Marks the connection unusable until it is closed and reopened, then reports @p reason via on_error.
- * @remarks Must be the caller's last access to @p http_data: on_error may close or destroy the client.
+ *        Does nothing if the client is closing, closed or has already failed, so each failure is reported once.
+ * @remarks Must be the caller's last access to @p http_data: on_error may close the client.
  */
 static void fail_connection(HTTP_CLIENT_HANDLE_DATA* http_data, HTTP_CALLBACK_REASON reason)
 {
-    /* Codes_SRS_UHTTP_07_067: [ A send or I/O failure shall call on_error and prevent further requests until the connection is closed and reopened. ] */
-    http_data->connected = 0;
-    http_data->recv_msg.recv_state = state_failed;
-    if (http_data->on_error != NULL)
+    RESPONSE_MESSAGE_STATE state = http_data->recv_msg.recv_state;
+    if (state != state_closing && state != state_closed && state != state_failed)
     {
-        http_data->on_error(http_data->error_user_ctx, reason);
+        /* Codes_SRS_UHTTP_07_067: [ A send or I/O failure shall call on_error and prevent further requests until the connection is closed and reopened. ] */
+        http_data->connected = 0;
+        http_data->recv_msg.recv_state = state_failed;
+        if (http_data->on_error != NULL)
+        {
+            http_data->on_error(http_data->error_user_ctx, reason);
+        }
+    }
+}
+
+/**
+ * @brief Fails the connection when xio reports an asynchronous send error for a request.
+ */
+static void send_complete_callback(void* context, IO_SEND_RESULT send_result)
+{
+    // IO_SEND_CANCELLED comes from xio_close or xio_destroy and is not a connection failure.
+    if (send_result == IO_SEND_ERROR && context != NULL)
+    {
+        LogError("Failure sending HTTP request");
+        fail_connection((HTTP_CLIENT_HANDLE_DATA*)context, HTTP_CALLBACK_REASON_SEND_FAILED);
     }
 }
 
@@ -1265,6 +1280,8 @@ void uhttp_client_destroy(HTTP_CLIENT_HANDLE handle)
             handle->host_name = NULL;
         }
         free_queued_requests_and_response(handle);
+        // Send completions fired by xio_destroy must not report errors on a client being destroyed.
+        handle->recv_msg.recv_state = state_closed;
         singlylinkedlist_destroy(handle->data_list);
         xio_destroy(handle->xio_handle);
         free(handle->certificate);
@@ -1509,8 +1526,9 @@ void uhttp_client_dowork(HTTP_CLIENT_HANDLE handle)
                     size_t content_len = BUFFER_length(send_data->content);
                     /* Codes_SRS_UHTTP_07_052: [uhttp_client_dowork shall call xio_send to transmits the header information... ] */
                     /* Codes_SRS_UHTTP_07_053: [ Then uhttp_client_dowork shall use xio_send to transmit the content of the http request. ] */
+                    // A send error reported during the header send fails the connection; do not send the body after it.
                     bool send_failed = send_http_data(http_data, send_data->request_type, STRING_c_str(send_data->relative_path), send_data->header_line) != 0 ||
-                        (content_len > 0 && write_data_line(http_data, BUFFER_u_char(send_data->content), content_len) != 0);
+                        !http_data->connected || (content_len > 0 && write_data_line(http_data, BUFFER_u_char(send_data->content), content_len) != 0);
 
                     /* Codes_SRS_UHTTP_07_046: [ http_client_dowork shall free resouces queued to send to the http endpoint. ] */
                     STRING_delete(send_data->relative_path);

@@ -58,16 +58,18 @@ MU_DEFINE_ENUM(HTTP_CALLBACK_REASON, HTTP_CALLBACK_REASON_VALUES);
 
 typedef void(*ON_HTTP_OPEN_COMPLETE_CALLBACK)(void* callback_ctx, HTTP_CALLBACK_REASON open_result);
 /**
- * @brief Reports a send or I/O failure on the connection.
+ * @brief Reports a send or I/O failure on the connection, once per failure.
  * @remarks Requests already sent or still queued are not completed. Further requests fail with
  *          HTTP_CLIENT_INVALID_STATE until the client is closed and reopened.
+ *          The callback may close the client but must not destroy it; destroy it after uhttp_client_dowork returns.
  */
 typedef void(*ON_HTTP_ERROR_CALLBACK)(void* callback_ctx, HTTP_CALLBACK_REASON error_result);
 
 /**
  * @brief Completes a request; called at most once per request.
  * @remarks HTTP_CALLBACK_REASON_PARSING_ERROR means the response was malformed. Further requests fail with
- *          HTTP_CLIENT_INVALID_STATE until the client is closed and reopened. The callback may close or destroy the client.
+ *          HTTP_CLIENT_INVALID_STATE until the client is closed and reopened.
+ *          The callback may close the client but must not destroy it; destroy it after uhttp_client_dowork returns.
  */
 typedef void(*ON_HTTP_REQUEST_CALLBACK)(void* callback_ctx, HTTP_CALLBACK_REASON request_result, const unsigned char* content, size_t content_length, unsigned int status_code,
     HTTP_HEADERS_HANDLE response_headers);
